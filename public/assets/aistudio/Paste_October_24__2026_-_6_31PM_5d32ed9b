@@ -1,0 +1,753 @@
+[صوت 7] نفّذ فعلياً (لا تكتفِ بالشرح): نافذة «خوادم الصوت المجانية» (تلقائي، ثم بلا مفتاح: Polly وGoogle وEdge، ثم بمفتاح: Azure) مع خيارات خاصة بكل خادم. ملف جديد كامل + ملف يُستبدل بالكامل + 39 تعديلاً حرفياً. لا تغيّر أي شيء آخر. إن لم تجد النص القديم حرفياً توقف وأبلغني.
+
+=== ملف يُستبدل بالكامل: server/ttsFree.ts (احذف محتواه القديم وضع التالي) ===
+// HFD Studio - خوادم الصوت المجانية: سجل عام لمحركات (Edge/Polly/Google/Azure) + سلسلة تلقائية + اختيار خادم محدد
+import type { Express, Request, Response } from 'express';
+import { getKey } from './userKeys';
+
+export type TtsReq = { text: string; voice: string; gender: 'm' | 'f'; lang: string; rank: number; pick: string };
+export type TtsProvider = {
+  id: string; label: string; desc: string;
+  group: 'free' | 'key';          // free = بلا مفتاح، key = يحتاج مفتاحاً (طبقة مجانية)
+  needsKey: boolean;
+  dialects: boolean;              // هل يدعم لهجات منفصلة لنفس اللغة
+  catalog?: 'edge';               // يستعمل كتالوج أصوات Edge كما هو
+  voices?: (lang: string) => [string, string][]; // أصوات اللغة (معرّف، وصف)
+  hasLang: (lang: string) => boolean;
+  ready: () => boolean;           // جاهز (المفتاح موجود إن لزم)
+  run: (r: TtsReq) => Promise<Buffer>;
+};
+
+const PROVIDERS = new Map<string, TtsProvider>();
+const AUTO_ORDER = ['azure', 'edge', 'polly', 'google']; // التلقائي: الأجود أولاً (Azure يعمل فقط إن وُجد المفتاح)
+const UI_ORDER = ['polly', 'google', 'edge', 'azure'];   // ترتيب النافذة: بلا مفتاح ثم بمفتاح
+const COOL_MS = 5 * 60 * 1000;
+const down = new Map<string, number>();
+const UA = 'Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120 Mobile Safari/537.36';
+
+export function registerTtsProvider(p: TtsProvider) { PROVIDERS.set(p.id, p); }
+export const getTtsProvider = (id: string) => PROVIDERS.get(id);
+
+export function splitForTts(text: string, max: number): string[] {
+  const out: string[] = [];
+  let cur = '';
+  const push = () => { if (cur.trim()) out.push(cur.trim()); cur = ''; };
+  const sents = text.replace(/\s+/g, ' ').trim().match(/[^.!?؟۔。;؛:]+[.!?؟۔。;؛:]*\s*/g) || [text];
+  for (const s of sents) {
+    if (s.length > max) {
+      push();
+      for (const w of s.split(' ')) { if ((cur + ' ' + w).length > max) push(); cur = cur ? cur + ' ' + w : w; }
+      push();
+    } else if ((cur + s).length > max) { push(); cur = s; } else cur += s;
+  }
+  push();
+  return out.flatMap((c) => (c.length > max ? c.match(new RegExp(`.{1,${max}}`, 'gs')) || [] : [c]));
+}
+
+const isMp3 = (b: Buffer) => b.length > 500 && ((b[0] === 0x49 && b[1] === 0x44 && b[2] === 0x33) || (b[0] === 0xff && (b[1] & 0xe0) === 0xe0));
+
+async function getMp3(url: string, headers: Record<string, string> = {}): Promise<Buffer> {
+  const r = await fetch(url, { headers: { 'User-Agent': UA, ...headers }, signal: AbortSignal.timeout(15000) });
+  if (!r.ok) throw new Error('HTTP ' + r.status);
+  const b = Buffer.from(await r.arrayBuffer());
+  if (!isMp3(b)) throw new Error('رد ليس MP3 (' + b.length + 'B)');
+  return b;
+}
+
+async function chunked(r: TtsReq, max: number, urlOf: (part: string) => string, headers?: Record<string, string>) {
+  const bufs: Buffer[] = [];
+  for (const p of splitForTts(r.text, max)) bufs.push(await getMp3(urlOf(p), headers));
+  if (!bufs.length) throw new Error('نص فارغ');
+  return Buffer.concat(bufs);
+}
+
+// ---- Amazon Polly عبر StreamElements (بلا مفتاح): رجال/نساء لكل لغة ----
+const POLLY: Record<string, { m: string[]; f: string[] }> = {
+  ar: { m: [], f: ['Zeina'] },
+  fr: { m: ['Mathieu'], f: ['Celine', 'Lea'] },
+  en: { m: ['Brian', 'Joey', 'Matthew', 'Justin', 'Russell'], f: ['Amy', 'Joanna', 'Emma', 'Salli', 'Kendra', 'Kimberly', 'Ivy'] },
+  es: { m: ['Miguel', 'Enrique'], f: ['Conchita', 'Lucia', 'Penelope'] },
+  de: { m: ['Hans'], f: ['Marlene', 'Vicki'] },
+  it: { m: ['Giorgio'], f: ['Carla', 'Bianca'] },
+  pt: { m: ['Ricardo', 'Cristiano'], f: ['Vitoria', 'Ines'] },
+  nl: { m: ['Ruben'], f: ['Lotte'] },
+  tr: { m: [], f: ['Filiz'] },
+  ru: { m: ['Maxim'], f: ['Tatyana'] },
+  pl: { m: ['Jacek', 'Jan'], f: ['Ewa', 'Maja'] },
+  sv: { m: [], f: ['Astrid'] },
+  da: { m: ['Mads'], f: ['Naja'] },
+  ja: { m: ['Takumi'], f: ['Mizuki'] },
+  ko: { m: [], f: ['Seoyeon'] },
+  hi: { m: [], f: ['Aditi'] }
+};
+registerTtsProvider({
+  id: 'polly', label: 'Amazon Polly', group: 'free', needsKey: false, dialects: false,
+  desc: 'أصوات بأسمائها (رجال ونساء) لـ 16 لغة · بلا لهجات',
+  hasLang: (l) => !!POLLY[l],
+  voices: (l) => [...(POLLY[l]?.m || []).map((n): [string, string] => [n, `${n} · رجل`]), ...(POLLY[l]?.f || []).map((n): [string, string] => [n, `${n} · امرأة`])],
+  ready: () => true,
+  run: (r) => {
+    const g = POLLY[r.lang];
+    const all = [...g.m, ...g.f];
+    const own = r.gender === 'f' ? g.f : g.m;
+    const list = own.length ? own : all;
+    const v = all.includes(r.pick) ? r.pick : list[Math.max(0, r.rank) % list.length];
+    return chunked(r, 250, (p) => `https://api.streamelements.com/kappa/v2/speech?voice=${v}&text=${encodeURIComponent(p)}`);
+  }
+});
+
+// ---- Google Translate TTS (بلا مفتاح): كل اللغات، صوت واحد ----
+registerTtsProvider({
+  id: 'google', label: 'Google', group: 'free', needsKey: false, dialects: false,
+  desc: 'كل اللغات · صوت واحد آلي (الأبسط جودة)',
+  hasLang: (l) => /^[a-z]{2,3}$/.test(l),
+  ready: () => true,
+  run: (r) => {
+    const tl = r.lang === 'zh' ? 'zh-CN' : r.lang;
+    return chunked(r, 180, (p) => `https://translate.google.com/translate_tts?ie=UTF-8&client=tw-ob&tl=${tl}&q=${encodeURIComponent(p)}`, { Referer: 'https://translate.google.com/' });
+  }
+});
+
+// ---- Azure Speech (بمفتاح، 500 ألف حرف/شهر مجاناً): نفس أصوات Edge ولهجاته. المفتاح بصيغة «المفتاح.المنطقة» ----
+function azureCreds() {
+  const v = getKey('azure');
+  const i = v.lastIndexOf('.');
+  if (i < 8 || i >= v.length - 2) return null;
+  const region = v.slice(i + 1).toLowerCase();
+  return /^[a-z0-9]{3,30}$/.test(region) ? { key: v.slice(0, i), region } : null;
+}
+const xml = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+registerTtsProvider({
+  id: 'azure', label: 'Azure Speech', group: 'key', needsKey: true, dialects: true, catalog: 'edge',
+  desc: 'نفس أصوات Edge ولهجاته · طبقة مجانية 500 ألف حرف/شهر',
+  hasLang: () => true,
+  ready: () => !!azureCreds(),
+  run: async (r) => {
+    const c = azureCreds();
+    if (!c) throw new Error('أضف مفتاح Azure بصيغة المفتاح.المنطقة');
+    const loc = r.voice.split('-').slice(0, 2).join('-');
+    const bufs: Buffer[] = [];
+    for (const p of splitForTts(r.text, 2500)) {
+      const res = await fetch(`https://${c.region}.tts.speech.microsoft.com/cognitiveservices/v1`, {
+        method: 'POST',
+        headers: { 'Ocp-Apim-Subscription-Key': c.key, 'Content-Type': 'application/ssml+xml', 'X-Microsoft-OutputFormat': 'audio-24khz-48kbitrate-mono-mp3', 'User-Agent': 'HFDStudio' },
+        body: `<speak version="1.0" xml:lang="${loc}"><voice name="${r.voice}">${xml(p)}</voice></speak>`,
+        signal: AbortSignal.timeout(30000)
+      });
+      if (!res.ok) throw new Error(res.status === 401 || res.status === 403 ? 'مفتاح أو منطقة Azure غير صالحين' : 'HTTP ' + res.status);
+      const b = Buffer.from(await res.arrayBuffer());
+      if (!isMp3(b)) throw new Error('رد ليس MP3 (' + b.length + 'B)');
+      bufs.push(b);
+    }
+    if (!bufs.length) throw new Error('نص فارغ');
+    return Buffer.concat(bufs);
+  }
+});
+
+/** only محدد: يُجرَّب هذا الخادم وحده (بلا انتقال صامت). وإلا: التلقائي بالترتيب، وما فشل يُتجاهل 5 دقائق. */
+export async function synthChain(r: TtsReq, only?: string): Promise<{ buf: Buffer; engine: string }> {
+  if (only && only !== 'auto') {
+    const p = PROVIDERS.get(only);
+    if (!p) throw new Error('خادم غير معروف');
+    if (!p.ready()) throw new Error(`${p.label}: يتطلب مفتاحاً (أضفه من نافذة المفاتيح)`);
+    if (!p.hasLang(r.lang)) throw new Error(`${p.label}: لا يدعم هذه اللغة`);
+    try {
+      return { buf: await p.run(r), engine: p.id };
+    } catch (e: any) {
+      throw new Error(`${p.label}: ${String(e?.message || e).slice(0, 120)}`);
+    }
+  }
+  const cands = AUTO_ORDER.map((id) => PROVIDERS.get(id)).filter((p): p is TtsProvider => !!p && p.ready() && p.hasLang(r.lang));
+  const now = Date.now();
+  const live = cands.filter((p) => (down.get(p.id) || 0) <= now);
+  const errs: string[] = [];
+  for (const p of [...live, ...cands.filter((p) => !live.includes(p))]) {
+    try {
+      const buf = await p.run(r);
+      down.delete(p.id);
+      return { buf, engine: p.id };
+    } catch (e: any) {
+      const m = String(e?.message || e).slice(0, 80);
+      errs.push(`${p.id}: ${m}`);
+      down.set(p.id, Date.now() + COOL_MS);
+      console.error('[tts]', p.id, 'فشل:', m);
+    }
+  }
+  throw new Error(errs.join(' | ').slice(0, 200) || 'لا يوجد محرك صوت لهذه اللغة');
+}
+
+export function registerTtsStatusRoute(app: Express) {
+  app.get('/api/tts-engines', (_q: Request, res: Response) => {
+    const now = Date.now();
+    res.json(AUTO_ORDER.filter((id) => PROVIDERS.has(id)).map((id) => ({ id, label: PROVIDERS.get(id)!.label, pausedSec: Math.max(0, Math.round(((down.get(id) || 0) - now) / 1000)) })));
+  });
+  // قائمة الخوادم لنافذة الاختيار (المفاتيح لا تُرسل، فقط هل هي موجودة)
+  app.get('/api/tts-servers', (_q: Request, res: Response) => {
+    const now = Date.now();
+    res.json(UI_ORDER.filter((id) => PROVIDERS.has(id)).map((id) => {
+      const p = PROVIDERS.get(id)!;
+      return { id, label: p.label, desc: p.desc, group: p.group, needsKey: p.needsKey, hasKey: p.ready(), dialects: p.dialects, pausedSec: Math.max(0, Math.round(((down.get(id) || 0) - now) / 1000)) };
+    }));
+  });
+}
+=== نهاية server/ttsFree.ts ===
+
+=== ملف جديد كامل: components/TtsServerSheet.tsx ===
+import React, { useEffect, useState } from 'react';
+
+const KEY = 'hfd_tts_server';
+export const readTtsServer = (): string => { try { return localStorage.getItem(KEY) || 'auto'; } catch { return 'auto'; } };
+export const saveTtsServer = (s: string) => { try { localStorage.setItem(KEY, s); } catch { /* ignore */ } };
+export const SERVER_SHORT: Record<string, string> = { auto: 'تلقائي', polly: 'Polly', google: 'Google', edge: 'Edge', azure: 'Azure' };
+
+interface Srv { id: string; label: string; desc: string; group: 'free' | 'key'; needsKey: boolean; hasKey: boolean; dialects: boolean; pausedSec: number }
+interface Props { open: boolean; onClose: () => void; server: string; setServer: (s: string) => void; ar: boolean; isDarkMode: boolean }
+
+/** نافذة اختيار خادم الصوت المجاني: التلقائي أولاً، ثم بلا مفتاح، ثم بمفتاح */
+export const TtsServerSheet = ({ open, onClose, server, setServer, ar, isDarkMode }: Props) => {
+  const [list, setList] = useState<Srv[]>([]);
+  const [err, setErr] = useState(false);
+  const load = () => {
+    setErr(false);
+    fetch('/api/tts-servers').then((r) => r.json()).then((j) => { if (Array.isArray(j)) setList(j); else setErr(true); }).catch(() => setErr(true));
+  };
+  useEffect(() => { if (open) load(); }, [open]);
+  if (!open) return null;
+
+  const pick = (id: string) => { setServer(id); onClose(); };
+  const card = (on: boolean, off: boolean) => `w-full text-start rounded-2xl border p-3 transition-all ${
+    on ? 'border-indigo-500 bg-indigo-600/15 ring-2 ring-indigo-500/40'
+      : isDarkMode ? 'border-slate-700 bg-slate-900' : 'border-slate-200 bg-white'
+  } ${off ? 'opacity-70' : 'active:scale-[0.99]'}`;
+  const head = (t: string) => <div className="text-[11px] font-extrabold opacity-60 pt-1">{t}</div>;
+
+  const item = (s: Srv) => {
+    const locked = s.needsKey && !s.hasKey;
+    return (
+      <div key={s.id} className={card(server === s.id, locked)}>
+        <button type="button" disabled={locked} onClick={() => pick(s.id)} className="w-full text-start disabled:cursor-not-allowed">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-sm font-black">{s.label}{server === s.id ? ' ✓' : ''}</span>
+            <span className="flex items-center gap-1 text-[10px] font-black">
+              {s.dialects && <span className="px-1.5 py-0.5 rounded-md bg-emerald-600/20 text-emerald-500">{ar ? 'لهجات' : 'Dialects'}</span>}
+              {s.pausedSec > 0 && <span className="px-1.5 py-0.5 rounded-md bg-amber-500/20 text-amber-500">{ar ? `متوقف ${Math.ceil(s.pausedSec / 60)}د` : `paused ${Math.ceil(s.pausedSec / 60)}m`}</span>}
+            </span>
+          </div>
+          <div className="text-[11px] opacity-70 mt-0.5 leading-snug">{s.desc}</div>
+        </button>
+        {locked && (
+          <button type="button" onClick={() => { onClose(); window.dispatchEvent(new CustomEvent('hfd-open-keys')); }} className="mt-2 px-3 py-1.5 rounded-lg bg-amber-500 text-white text-[11px] font-black active:scale-95">
+            {ar ? 'أضف المفتاح' : 'Add key'}
+          </button>
+        )}
+      </div>
+    );
+  };
+
+  return (
+    <div className="fixed inset-0 z-[70] flex items-end sm:items-center justify-center bg-black/60 p-2" onClick={onClose}>
+      <div
+        dir={ar ? 'rtl' : 'ltr'}
+        onClick={(e) => e.stopPropagation()}
+        className={`w-full max-w-md max-h-[85vh] overflow-y-auto rounded-3xl border p-3 space-y-2 ${isDarkMode ? 'bg-slate-950 border-slate-800 text-slate-100' : 'bg-slate-50 border-slate-200 text-slate-900'}`}
+      >
+        <div className="flex items-center justify-between">
+          <div className="text-sm font-black">{ar ? 'خوادم الصوت المجانية' : 'Free voice servers'}</div>
+          <button type="button" onClick={onClose} className="px-3 py-1 rounded-lg bg-slate-500/30 text-xs font-black">{ar ? 'إغلاق' : 'Close'}</button>
+        </div>
+        {err && <button type="button" onClick={load} className="w-full py-2 rounded-xl bg-amber-500 text-white text-xs font-black">{ar ? 'تعذّر تحميل القائمة — إعادة' : 'Could not load — retry'}</button>}
+
+        <div className={card(server === 'auto', false)}>
+          <button type="button" onClick={() => pick('auto')} className="w-full text-start">
+            <div className="text-sm font-black">{ar ? 'تلقائي' : 'Auto'}{server === 'auto' ? ' ✓' : ''}</div>
+            <div className="text-[11px] opacity-70 mt-0.5 leading-snug">{ar ? 'الافتراضي: يجرّب الأفضل المتاح ثم ينتقل للبديل تلقائياً.' : 'Default: tries the best available, then falls back.'}</div>
+          </button>
+        </div>
+
+        {head(ar ? 'بلا مفتاح' : 'No key')}
+        {list.filter((s) => s.group === 'free').map(item)}
+        {list.some((s) => s.group === 'key') && head(ar ? 'بمفتاح (طبقة مجانية)' : 'With key (free tier)')}
+        {list.filter((s) => s.group === 'key').map(item)}
+        <div className="text-[10px] opacity-60 leading-snug pt-1">
+          {ar ? 'عند اختيار خادم محدد لا ينتقل التطبيق إلى غيره؛ إن فشل يظهر الخطأ ويمكنك العودة إلى «تلقائي».' : 'A chosen server never silently switches; on failure you see the error and can go back to Auto.'}
+        </div>
+      </div>
+    </div>
+  );
+};
+=== نهاية components/TtsServerSheet.tsx ===
+
+=== تعديل 1: server/userKeys.ts ===
+النص القديم (حرفياً):
+<<<
+| 'cfaccount' | 'cftoken';
+>>>
+يُستبدل بـ:
+<<<
+| 'cfaccount' | 'cftoken' | 'azure';
+>>>
+
+=== تعديل 2: server/userKeys.ts ===
+النص القديم (حرفياً):
+<<<
+cftoken: 'x-cf-token' };
+>>>
+يُستبدل بـ:
+<<<
+cftoken: 'x-cf-token', azure: 'x-azure-key' };
+>>>
+
+=== تعديل 3: server/userKeys.ts ===
+النص القديم (حرفياً):
+<<<
+cftoken: ['CF_API_TOKEN'] };
+>>>
+يُستبدل بـ:
+<<<
+cftoken: ['CF_API_TOKEN'], azure: ['AZURE_SPEECH_KEY'] };
+>>>
+
+=== تعديل 4: services/userKeys.ts ===
+النص القديم (حرفياً):
+<<<
+| 'cfaccount' | 'cftoken'; label
+>>>
+يُستبدل بـ:
+<<<
+| 'cfaccount' | 'cftoken' | 'azure'; label
+>>>
+
+=== تعديل 5: services/userKeys.ts ===
+النص القديم (حرفياً):
+<<<
+
+];
+const P = 'hfd_key_';
+>>>
+يُستبدل بـ:
+<<<
+
+  ,{ id: 'azure', label: 'Azure Speech', hdr: 'x-azure-key', required: false, link: 'https://portal.azure.com/#create/Microsoft.CognitiveServicesSpeechServices', hint: 'اختياري: أصوات Edge الرسمية بلهجاتها (500 ألف حرف مجاناً شهرياً). الصيغة: المفتاح ثم نقطة ثم المنطقة، مثل 3f2a...9c.westeurope' }
+];
+const P = 'hfd_key_';
+>>>
+
+=== تعديل 6: server/ttsEdge.ts ===
+النص القديم (حرفياً):
+<<<
+import { registerTtsProvider, registerTtsStatusRoute, synthChain } from './ttsFree';
+>>>
+يُستبدل بـ:
+<<<
+import { registerTtsProvider, registerTtsStatusRoute, synthChain, getTtsProvider } from './ttsFree';
+>>>
+
+=== تعديل 7: server/ttsEdge.ts ===
+النص القديم (حرفياً):
+<<<
+registerTtsProvider({ id: 'edge', label: 'Microsoft Edge', ok: () => true, run: (r) => synth(r.text, r.voice) });
+>>>
+يُستبدل بـ:
+<<<
+registerTtsProvider({ id: 'edge', label: 'Edge', group: 'free', needsKey: false, dialects: true, catalog: 'edge', desc: 'لغات ولهجات وأصوات كاملة (قد يحجبه السيرفر)', hasLang: () => true, ready: () => true, run: (r) => synth(r.text, r.voice) });
+>>>
+
+=== تعديل 8: server/ttsEdge.ts ===
+النص القديم (حرفياً):
+<<<
+  app.get('/api/tts-edge-catalog', (_req: Request, res: Response) => {
+    res.json(LANGS.filter(([t]) => VOICES[t]).map(([target, label, sample]) => ({
+      target, label, sample, voices: VOICES[target].map(([id, l]) => ({ id, label: l }))
+    })));
+  });
+>>>
+يُستبدل بـ:
+<<<
+  app.get('/api/tts-edge-catalog', (req: Request, res: Response) => {
+    const p = getTtsProvider(String(req.query?.server || ''));
+    const base = LANGS.filter(([t]) => VOICES[t]);
+    if (!p || p.catalog === 'edge') {
+      return res.json(base.map(([target, label, sample]) => ({ target, label, sample, voices: VOICES[target].map(([id, l]) => ({ id, label: l })) })));
+    }
+    // خادم آخر: اللغات التي يدعمها فقط (بلا لهجات إن لم يدعمها) وأصواته هو
+    const seen = new Set<string>();
+    const out: { target: string; label: string; sample: string; voices: { id: string; label: string }[] }[] = [];
+    for (const [target, label, sample] of base) {
+      const lang = VOICES[target][0][0].split('-')[0].toLowerCase();
+      if (!p.hasLang(lang) || (!p.dialects && seen.has(lang))) continue;
+      seen.add(lang);
+      out.push({ target, label, sample, voices: (p.voices ? p.voices(lang) : []).map(([id, l]) => ({ id, label: l })) });
+    }
+    res.json(out);
+  });
+>>>
+
+=== تعديل 9: server/ttsEdge.ts ===
+النص القديم (حرفياً):
+<<<
+{ text, voice: v, gender: gnd, lang: v.split('-')[0].toLowerCase(), rank },
+>>>
+يُستبدل بـ:
+<<<
+{ text, voice: v, gender: gnd, lang: v.split('-')[0].toLowerCase(), rank, pick: typeof req.body?.voice === 'string' ? req.body.voice : '' },
+>>>
+
+=== تعديل 10: server/ttsEdge.ts ===
+النص القديم (حرفياً):
+<<<
+      res.json({ error: 'Edge: ' + msg });
+>>>
+يُستبدل بـ:
+<<<
+      res.json({ error: msg });
+>>>
+
+=== تعديل 11: services/androidVoiceEngine.ts ===
+النص القديم (حرفياً):
+<<<
+  edgeVoice?: string;
+  transform?
+>>>
+يُستبدل بـ:
+<<<
+  edgeVoice?: string;
+  edgeProvider?: string;
+  transform?
+>>>
+
+=== تعديل 12: services/androidVoiceEngine.ts ===
+النص القديم (حرفياً):
+<<<
+  voice?: string;
+  transform?
+>>>
+يُستبدل بـ:
+<<<
+  voice?: string;
+  provider?: string;
+  transform?
+>>>
+
+=== تعديل 13: services/androidVoiceEngine.ts ===
+النص القديم (حرفياً):
+<<<
+        voice: params.edgeVoice,
+
+>>>
+يُستبدل بـ:
+<<<
+        voice: params.edgeVoice,
+        provider: params.edgeProvider,
+>>>
+
+=== تعديل 14: services/androidVoiceEngine.ts ===
+النص القديم (حرفياً):
+<<<
+gender: opts?.gender, voice: opts?.voice }),
+>>>
+يُستبدل بـ:
+<<<
+gender: opts?.gender, voice: opts?.voice, provider: opts?.provider }),
+>>>
+
+=== تعديل 15: components/VoiceEnginePlus.tsx ===
+النص القديم (حرفياً):
+<<<
+import React, { useRef } from 'react';
+>>>
+يُستبدل بـ:
+<<<
+import React, { useRef, useState } from 'react';
+import { TtsServerSheet, SERVER_SHORT } from './TtsServerSheet';
+>>>
+
+=== تعديل 16: components/VoiceEnginePlus.tsx ===
+النص القديم (حرفياً):
+<<<
+  generating: boolean;
+  ar: boolean;
+>>>
+يُستبدل بـ:
+<<<
+  generating: boolean;
+  server?: string;
+  setServer?: (s: string) => void;
+  ar: boolean;
+>>>
+
+=== تعديل 17: components/VoiceEnginePlus.tsx ===
+النص القديم (حرفياً):
+<<<
+  const fileRef = useRef<HTMLInputElement | null>(null);
+
+>>>
+يُستبدل بـ:
+<<<
+  const fileRef = useRef<HTMLInputElement | null>(null);
+  const [sheet, setSheet] = useState(false);
+  const srvName = p.server && p.server !== 'auto' ? (SERVER_SHORT[p.server] || p.server) : '';
+>>>
+
+=== تعديل 18: components/VoiceEnginePlus.tsx ===
+النص القديم (حرفياً):
+<<<
+{ id: 'edge', label: p.ar ? 'Edge مجاني' : 'Edge free', icon: '🆓' },
+>>>
+يُستبدل بـ:
+<<<
+{ id: 'edge', label: (p.ar ? 'مجاني' : 'Free') + (srvName ? ` · ${srvName}` : '') + (p.setServer && p.engine === 'edge' ? ' ▾' : ''), icon: '🆓' },
+>>>
+
+=== تعديل 19: components/VoiceEnginePlus.tsx ===
+النص القديم (حرفياً):
+<<<
+? (p.ar ? 'صوت Edge المجاني فقط: لا يستهلك أي حصة Gemini.' : 'Free Edge voice only: no Gemini quota used.')
+>>>
+يُستبدل بـ:
+<<<
+? (p.ar ? 'صوت مجاني فقط (لا يستهلك حصة Gemini). اضغط الزر مرة ثانية لاختيار الخادم.' : 'Free voice only (no Gemini quota). Tap again to choose the server.')
+>>>
+
+=== تعديل 20: components/VoiceEnginePlus.tsx ===
+النص القديم (حرفياً):
+<<<
+            onClick={() => p.setEngine(o.id)}
+>>>
+يُستبدل بـ:
+<<<
+            onClick={() => { if (o.id === 'edge' && p.engine === 'edge' && p.setServer) setSheet(true); else p.setEngine(o.id); }}
+>>>
+
+=== تعديل 21: components/VoiceEnginePlus.tsx ===
+النص القديم (حرفياً):
+<<<
+      <input
+        ref={fileRef}
+>>>
+يُستبدل بـ:
+<<<
+      {p.setServer && <TtsServerSheet open={sheet} onClose={() => setSheet(false)} server={p.server || 'auto'} setServer={p.setServer} ar={p.ar} isDarkMode={p.isDarkMode} />}
+      <input
+        ref={fileRef}
+>>>
+
+=== تعديل 22: components/VoiceExtras.tsx ===
+النص القديم (حرفياً):
+<<<
+import type { VoiceEngineMode } from './VoiceEnginePlus';
+>>>
+يُستبدل بـ:
+<<<
+import type { VoiceEngineMode } from './VoiceEnginePlus';
+import { readTtsServer, SERVER_SHORT } from './TtsServerSheet';
+>>>
+
+=== تعديل 23: components/VoiceExtras.tsx ===
+النص القديم (حرفياً):
+<<<
+const ENGINE_LABEL: Record<string, string> = { edge: 'Edge', polly: 'Amazon Polly', google: 'Google' };
+>>>
+يُستبدل بـ:
+<<<
+const ENGINE_LABEL: Record<string, string> = { edge: 'Edge', polly: 'Amazon Polly', google: 'Google', azure: 'Azure' };
+// اختيار الصوت لكل خادم على حدة (تلقائي وEdge يشتركان في المفتاح القديم)
+const pickKey = () => { const s = readTtsServer(); return s === 'auto' || s === 'edge' ? PICK_KEY : `${PICK_KEY}_${s}`; };
+>>>
+
+=== تعديل 24: components/VoiceExtras.tsx ===
+النص القديم (حرفياً):
+<<<
+JSON.parse(localStorage.getItem(PICK_KEY) || 'null')
+>>>
+يُستبدل بـ:
+<<<
+JSON.parse(localStorage.getItem(pickKey()) || 'null')
+>>>
+
+=== تعديل 25: components/VoiceExtras.tsx ===
+النص القديم (حرفياً):
+<<<
+try { if (p) localStorage.setItem(PICK_KEY, JSON.stringify(p)); else localStorage.removeItem(PICK_KEY); }
+>>>
+يُستبدل بـ:
+<<<
+try { if (p) localStorage.setItem(pickKey(), JSON.stringify(p)); else localStorage.removeItem(pickKey()); }
+>>>
+
+=== تعديل 26: components/VoiceExtras.tsx ===
+النص القديم (حرفياً):
+<<<
+  ar: boolean;
+  isDarkMode: boolean;
+}
+
+export const VoiceExtras = ({ engine, pick, setPick, ar, isDarkMode }: Props) => {
+>>>
+يُستبدل بـ:
+<<<
+  ar: boolean;
+  isDarkMode: boolean;
+  server?: string;
+}
+
+export const VoiceExtras = ({ engine, pick, setPick, ar, isDarkMode, server = 'auto' }: Props) => {
+>>>
+
+=== تعديل 27: components/VoiceExtras.tsx ===
+النص القديم (حرفياً):
+<<<
+    fetch('/api/tts-edge-catalog')
+>>>
+يُستبدل بـ:
+<<<
+    fetch('/api/tts-edge-catalog?server=' + (server === 'auto' ? '' : server))
+>>>
+
+=== تعديل 28: components/VoiceExtras.tsx ===
+النص القديم (حرفياً):
+<<<
+  useEffect(() => { if (engine !== 'gemini' && !cat) load(); }, [engine]);
+>>>
+يُستبدل بـ:
+<<<
+  useEffect(() => { if (engine !== 'gemini') { setCat(null); load(); } }, [engine, server]);
+  // اختيار محفوظ لا يوجد في كتالوج هذا الخادم (لغة/لهجة غير مدعومة): يُمسح
+  useEffect(() => { if (cat && pick && !cat.some((l) => l.target === pick.target)) setPick(null); }, [cat]);
+>>>
+
+=== تعديل 29: components/VoiceExtras.tsx ===
+النص القديم (حرفياً):
+<<<
+const ck = `${target}|${voice}|${text}`;
+>>>
+يُستبدل بـ:
+<<<
+const ck = `${server}|${target}|${voice}|${text}`;
+>>>
+
+=== تعديل 30: components/VoiceExtras.tsx ===
+النص القديم (حرفياً):
+<<<
+body: JSON.stringify({ text, target, voice })
+>>>
+يُستبدل بـ:
+<<<
+body: JSON.stringify({ text, target, voice, provider: server === 'auto' ? undefined : server })
+>>>
+
+=== تعديل 31: components/VoiceExtras.tsx ===
+النص القديم (حرفياً):
+<<<
+{ar ? 'صوت Edge واللغة' : 'Edge voice & language'}
+>>>
+يُستبدل بـ:
+<<<
+{ar ? `خيارات الخادم: ${SERVER_SHORT[server] || server}` : `Server options: ${SERVER_SHORT[server] || server}`}
+>>>
+
+=== تعديل 32: components/VoiceExtras.tsx ===
+النص القديم (حرفياً):
+<<<
+        <div className={`text-[10px] font-bold ${last === 'edge' ? 'opacity-60' : 'text-amber-500'}`}>
+          {ar ? `آخر محرك: ${ENGINE_LABEL[last] || last}` : `Last engine: ${ENGINE_LABEL[last] || last}`}
+          {last !== 'edge' && (ar ? ' — Edge غير متاح الآن (احتياطي مجاني): الصوت تقريبي واللهجات غير مدعومة.' : ' — Edge unavailable (free fallback): approximate voice, no dialects.')}
+        </div>
+>>>
+يُستبدل بـ:
+<<<
+        <div className={`text-[10px] font-bold ${last === 'edge' || last === 'azure' || server !== 'auto' ? 'opacity-60' : 'text-amber-500'}`}>
+          {ar ? `آخر محرك: ${ENGINE_LABEL[last] || last}` : `Last engine: ${ENGINE_LABEL[last] || last}`}
+          {server === 'auto' && last !== 'edge' && last !== 'azure' && (ar ? ' — احتياطي مجاني: الصوت تقريبي واللهجات غير مدعومة. اختر خادماً من زر «مجاني».' : ' — free fallback: approximate voice, no dialects. Pick a server from the Free button.')}
+        </div>
+>>>
+
+=== تعديل 33: components/VoiceExtras.tsx ===
+النص القديم (حرفياً):
+<<<
+setPick(t && l ? { target: t, voice: l.voices[0].id } : null);
+>>>
+يُستبدل بـ:
+<<<
+setPick(t && l ? { target: t, voice: l.voices[0]?.id || '' } : null);
+>>>
+
+=== تعديل 34: components/VoiceExtras.tsx ===
+النص القديم (حرفياً):
+<<<
+              <select className={field} value={pick.voice} onChange={(e) => setPick({ target: pick.target, voice: e.target.value })}>
+                {lang.voices.map((v) => <option key={v.id} value={v.id}>{v.label}</option>)}
+              </select>
+>>>
+يُستبدل بـ:
+<<<
+              {lang.voices.length > 0 ? (
+                <select className={field} value={pick.voice} onChange={(e) => setPick({ target: pick.target, voice: e.target.value })}>
+                  {lang.voices.map((v) => <option key={v.id} value={v.id}>{v.label}</option>)}
+                </select>
+              ) : (
+                <div className={`${field} opacity-70`}>{ar ? 'صوت واحد لهذه اللغة' : 'Single voice for this language'}</div>
+              )}
+>>>
+
+=== تعديل 35: App.tsx ===
+النص القديم (حرفياً):
+<<<
+import { VoiceExtras, EdgePick, readEdgePick, saveEdgePick, speechHooks } from './components/VoiceExtras';
+>>>
+يُستبدل بـ:
+<<<
+import { VoiceExtras, EdgePick, readEdgePick, saveEdgePick, speechHooks } from './components/VoiceExtras';
+import { readTtsServer, saveTtsServer } from './components/TtsServerSheet';
+>>>
+
+=== تعديل 36: App.tsx ===
+النص القديم (حرفياً):
+<<<
+  const setEdgePick = (p: EdgePick | null) => { setEdgePickState(p); saveEdgePick(p); };
+>>>
+يُستبدل بـ:
+<<<
+  const setEdgePick = (p: EdgePick | null) => { setEdgePickState(p); saveEdgePick(p); };
+  const [ttsServer, setTtsServerState] = useState<string>(readTtsServer);
+  const setTtsServer = (s: string) => { saveTtsServer(s); setTtsServerState(s); setEdgePickState(readEdgePick()); };
+>>>
+
+=== تعديل 37: App.tsx ===
+النص القديم (حرفياً):
+<<<
+          edgeVoice: edgePick?.voice,
+          ...speechHooks(),
+>>>
+يُستبدل بـ:
+<<<
+          edgeVoice: edgePick?.voice,
+          edgeProvider: ttsServer === 'auto' ? undefined : ttsServer,
+          ...speechHooks(),
+>>>
+
+=== تعديل 38: App.tsx ===
+النص القديم (حرفياً):
+<<<
+          edgeVoice: edgePick?.voice,
+          ...speechHooks(ctl.signal),
+>>>
+يُستبدل بـ:
+<<<
+          edgeVoice: edgePick?.voice,
+          edgeProvider: ttsServer === 'auto' ? undefined : ttsServer,
+          ...speechHooks(ctl.signal),
+>>>
+
+=== تعديل 39: App.tsx ===
+النص القديم (حرفياً):
+<<<
+generating={isGenerating} ar={lang === 'ar'} isDarkMode={isDarkMode} />
+          <VoiceExtras engine={voiceEngine} pick={edgePick} setPick={setEdgePick} ar={lang === 'ar'} isDarkMode={isDarkMode} />
+>>>
+يُستبدل بـ:
+<<<
+generating={isGenerating} server={ttsServer} setServer={setTtsServer} ar={lang === 'ar'} isDarkMode={isDarkMode} />
+          <VoiceExtras engine={voiceEngine} pick={edgePick} setPick={setEdgePick} ar={lang === 'ar'} isDarkMode={isDarkMode} server={ttsServer} />
+>>>
+
+بعد التطبيق شغّل البناء (build) وأبلغني بسطرين فقط: نجح/فشل + أي خطأ.

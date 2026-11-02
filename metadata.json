@@ -1,0 +1,8 @@
+{
+  "name": "HFD Studio",
+  "description": "Plateforme audio et storyboard de production vocale avec direction artistique avancée : modèle de subversion idéologique et guerre psychologique (Youri Bezmenov - إسقاط الدول الكبرى), récits éducatifs et prophétiques (فضل الابتسامة، خلق الرفق، إماطة الأذى، نعم الله الثلاث)، والتحسيس ضد التنمر، مع أصوات ذكاء اصطناعي احترافية وتوجيهات نبرة دقيقة ومؤثرات صوتية هادفة.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

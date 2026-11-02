@@ -1,0 +1,727 @@
+[ترجمة 2] نفّذ فعلياً (لا تكتفِ بالشرح): نافذة ترجمة مستقلة بدل اللوحة داخل الصفحة (زر إيقاف، محرك، فورية/كاملة، استرجاع الأصل، مقارنة المحركات) وجعل «تلقائي» = Pollinations ثم Gemini وإظهار سبب فشل Google. الملفات: TranslateModal.tsx جديد، وTrEngineChips.tsx الموجود يُستبدل محتواه بالكامل (ملفان أدناه)؛ ثم طبّق 18 تعديلاً بالنص الحرفي. لا تغيّر شيئاً آخر.
+
+=== ملف جديد 1: components/TranslateModal.tsx (أنشئه أو استبدل محتواه بهذا المحتوى حرفياً) ===
+<<<
+import React, { useEffect, useRef, useState } from 'react';
+import { X, Languages, Square } from 'lucide-react';
+import { androidVoiceEngine } from '../services/androidVoiceEngine';
+import { saveText } from '../services/textBackupStore';
+import { TrEngineChips } from './TrEngineChips';
+import { TrEngine, loadTrEngine, saveTrEngine, freeTyped, GOOGLE_TARGET, cancelTyped } from '../services/transcriptTranslateService';
+
+type Target = 'ar_standard' | 'ar_morocco' | 'ar_egypt' | 'ar_saudi' | 'fr' | 'en' | 'nl_be';
+const TARGETS: { id: Target; ico: string; ar: string; en: string }[] = [
+  { id: 'ar_standard', ico: '🇸🇦', ar: 'فصحى', en: 'MSA' },
+  { id: 'ar_morocco', ico: '🇲🇦', ar: 'دارجة', en: 'Darija' },
+  { id: 'ar_egypt', ico: '🇪🇬', ar: 'مصري', en: 'Egyptian' },
+  { id: 'ar_saudi', ico: '🇸🇦', ar: 'خليجي', en: 'Gulf' },
+  { id: 'fr', ico: '🇫🇷', ar: 'Français', en: 'Français' },
+  { id: 'en', ico: '🇬🇧', ar: 'English', en: 'English' },
+  { id: 'nl_be', ico: '🇧🇪', ar: 'Vlaams', en: 'Vlaams' }
+];
+const ENG_NAME: Record<TrEngine, string> = { auto: 'تلقائي', google: 'Google', poll: 'Pollinations', gemini: 'Gemini' };
+const ENG_NOTE: Record<TrEngine, [string, string]> = {
+  auto: ['Pollinations المجاني ثم Gemini عند الفشل', 'Free Pollinations, then Gemini on failure'],
+  google: ['Google فقط: فصحى/فرنسية/إنجليزية بلا لهجات', 'Google only: no dialects'],
+  poll: ['Pollinations فقط (مجاني، يدعم اللهجات)', 'Pollinations only (free, dialects)'],
+  gemini: ['Gemini فقط (يستهلك الحصة)', 'Gemini only (uses quota)']
+};
+const MODE_KEY = 'hfd_tr_mode';
+type CmpRow = { eng: 'google' | 'poll' | 'gemini'; state: 'wait' | 'run' | 'ok' | 'err'; text: string; secs: number };
+
+interface Props {
+  isOpen: boolean;
+  onClose: () => void;
+  lang: string;
+  isDarkMode: boolean;
+  getText: () => string;
+  onApply: (text: string, target: Target | null) => void;
+  onDub: () => void;
+}
+
+export const TranslateModal: React.FC<Props> = ({ isOpen, onClose, lang, isDarkMode, getText, onApply, onDub }) => {
+  const ar = lang === 'ar';
+  const [mode, setMode] = useState<'full' | 'instant'>(() => { try { return localStorage.getItem(MODE_KEY) === 'instant' ? 'instant' : 'full'; } catch { return 'full'; } });
+  const [eng, setEng] = useState<TrEngine>(() => loadTrEngine());
+  const [busy, setBusy] = useState(false);
+  const [msg, setMsg] = useState('');
+  const [elapsed, setElapsed] = useState(0);
+  const [err, setErr] = useState('');
+  const [res, setRes] = useState<{ eng: TrEngine; secs: number; from: number; to: number; warn: string } | null>(null);
+  const [orig, setOrig] = useState<string | null>(null);
+  const [cmpOn, setCmpOn] = useState(false);
+  const [cmp, setCmp] = useState<CmpRow[] | null>(null);
+  const runRef = useRef(0);
+
+  useEffect(() => {
+    const h = () => setEng(loadTrEngine());
+    window.addEventListener('hfd_tr_engine', h);
+    return () => window.removeEventListener('hfd_tr_engine', h);
+  }, []);
+  useEffect(() => {
+    if (!busy) { setElapsed(0); return; }
+    const t0 = Date.now();
+    const iv = setInterval(() => setElapsed(Math.floor((Date.now() - t0) / 1000)), 1000);
+    return () => clearInterval(iv);
+  }, [busy]);
+  useEffect(() => () => { runRef.current++; cancelTyped(); }, []);
+
+  if (!isOpen) return null;
+
+  const card = isDarkMode ? 'bg-slate-900 border-slate-700 text-slate-100' : 'bg-white border-slate-200 text-slate-900';
+  const sub = isDarkMode ? 'text-slate-400' : 'text-slate-500';
+  const box = isDarkMode ? 'bg-slate-800/60 border-slate-700' : 'bg-slate-50 border-slate-200';
+
+  const pickMode = (m: 'full' | 'instant') => { setMode(m); try { localStorage.setItem(MODE_KEY, m); } catch { /* ignore */ } };
+  const stop = () => { runRef.current++; cancelTyped(); setBusy(false); setMsg(''); setErr(ar ? 'أُوقفت الترجمة.' : 'Stopped.'); };
+  const close = () => { if (busy) stop(); onClose(); };
+
+  const go = async (target: Target) => {
+    const text = getText().trim();
+    if (!text) { setErr(ar ? 'اكتب نصاً أولاً.' : 'Write some text first.'); return; }
+    const id = ++runRef.current;
+    const e0 = loadTrEngine();
+    const t0 = Date.now();
+    setBusy(true); setErr(''); setRes(null); setCmp(null); setMsg('');
+    saveText(text, 'auto', ar ? 'النص الأصلي قبل الترجمة' : 'Original before translation').catch(() => {});
+    let wake: any = null;
+    try { wake = await (navigator as any).wakeLock?.request('screen'); } catch { /* ignore */ }
+    try {
+      let out = '';
+      let warn = '';
+      if (mode === 'full') {
+        const r = await androidVoiceEngine.translateFullLiteralText({
+          text,
+          targetLanguage: target,
+          onProgress: (m) => { if (runRef.current === id) setMsg(m); }
+        });
+        out = r.translatedText;
+        if (r.isPotentiallyIncomplete) warn = r.warningMessage || (ar ? 'قد تكون الترجمة غير مكتملة' : 'May be incomplete');
+      } else {
+        out = await androidVoiceEngine.translateText(text, target);
+      }
+      if (runRef.current !== id) return;
+      if (!out.trim()) throw new Error(ar ? 'رد فارغ من المحرك.' : 'Empty reply.');
+      setOrig(text);
+      onApply(out, target);
+      setRes({ eng: e0, secs: Math.round((Date.now() - t0) / 1000), from: text.length, to: out.length, warn });
+    } catch (e: any) {
+      if (runRef.current === id) setErr(e?.message || (ar ? 'تعذّرت الترجمة.' : 'Translation failed.'));
+    } finally {
+      try { wake?.release?.(); } catch { /* ignore */ }
+      if (runRef.current === id) setBusy(false);
+    }
+  };
+
+  // مقارنة بين المحركات على أول فقرة فقط (≤500 حرف): Google + Pollinations + Gemini (طلب واحد لكل منها)
+  const compare = async (target: Target) => {
+    const full = getText().trim();
+    if (!full) { setErr(ar ? 'اكتب نصاً أولاً.' : 'Write some text first.'); return; }
+    let sample = full.slice(0, 500);
+    if (full.length > 500) { const cut = Math.max(sample.lastIndexOf('\n'), sample.lastIndexOf('.'), sample.lastIndexOf('؟'), sample.lastIndexOf('?')); if (cut > 150) sample = sample.slice(0, cut + 1); }
+    const id = ++runRef.current;
+    const order: CmpRow['eng'][] = ['google', 'poll', 'gemini'];
+    let rows: CmpRow[] = order.map((e) => ({ eng: e, state: 'wait', text: '', secs: 0 }));
+    setBusy(true); setErr(''); setRes(null); setCmp(rows); setCmpOn(false);
+    const upd = (i: number, p: Partial<CmpRow>) => { rows = rows.map((r, k) => (k === i ? { ...r, ...p } : r)); if (runRef.current === id) setCmp(rows); };
+    for (let i = 0; i < order.length; i++) {
+      if (runRef.current !== id) return;
+      const e = order[i];
+      upd(i, { state: 'run' });
+      const t0 = Date.now();
+      try {
+        let out = '';
+        if (e === 'gemini') out = await androidVoiceEngine.translateText(sample, target, 'gemini');
+        else {
+          if (e === 'google' && !GOOGLE_TARGET[target]) throw new Error(ar ? 'لا يدعم هذه اللهجة' : 'No dialect support');
+          const r = await freeTyped(sample, target, e);
+          if (r.failed) throw new Error(r.reason || (ar ? 'فشل' : 'failed'));
+          out = r.text;
+        }
+        upd(i, { state: 'ok', text: out, secs: Math.round((Date.now() - t0) / 100) / 10 });
+      } catch (x: any) {
+        upd(i, { state: 'err', text: String(x?.message || x).slice(0, 140), secs: Math.round((Date.now() - t0) / 100) / 10 });
+      }
+    }
+    if (runRef.current === id) setBusy(false);
+  };
+
+  const undo = () => { if (orig !== null) { onApply(orig, null); setOrig(null); setRes(null); } };
+
+  const segBtn = (on: boolean) => `flex-1 py-1.5 rounded-lg text-[11px] font-black ${on ? 'bg-emerald-600 text-white' : (isDarkMode ? 'text-slate-300' : 'text-slate-600')}`;
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center p-2 bg-slate-950/75 backdrop-blur-sm" onClick={(e) => { if (e.target === e.currentTarget) close(); }}>
+      <div className={`w-full max-w-md max-h-[92dvh] flex flex-col rounded-2xl border shadow-2xl overflow-hidden ${card}`}>
+        <div className="flex items-center justify-between gap-2 px-3 py-2 border-b border-slate-700/30 shrink-0">
+          <div className="flex items-center gap-2 min-w-0">
+            <Languages className="w-4 h-4 text-emerald-500 shrink-0" />
+            <h3 className="text-sm font-extrabold truncate whitespace-nowrap">{ar ? 'ترجمة النص' : 'Translate text'}</h3>
+          </div>
+          <div className="flex items-center gap-1.5 shrink-0">
+            <button type="button" onClick={() => { close(); onDub(); }} className="px-2 py-1 rounded-lg text-[10px] font-extrabold bg-indigo-600 text-white">🎙️ {ar ? 'دبلجة' : 'Dub'}</button>
+            <button type="button" onClick={close} className="p-1.5 rounded-lg text-slate-400 hover:bg-slate-500/20" title={ar ? 'إغلاق' : 'Close'}><X className="w-4 h-4" /></button>
+          </div>
+        </div>
+
+        <div className="overflow-y-auto p-3 space-y-2.5">
+          <TrEngineChips ar={ar} isDarkMode={isDarkMode} />
+          <div className={`text-[10px] font-bold ${sub}`}>{ENG_NOTE[eng][ar ? 0 : 1]}</div>
+
+          <div className={`flex items-center gap-1 p-0.5 rounded-lg border ${box}`}>
+            <button type="button" className={segBtn(mode === 'full')} onClick={() => pickMode('full')}>📜 {ar ? 'كاملة بلا اختصار' : 'Full literal'}</button>
+            <button type="button" className={segBtn(mode === 'instant')} onClick={() => pickMode('instant')}>⚡ {ar ? 'فورية' : 'Instant'}</button>
+          </div>
+
+          <div className="grid grid-cols-4 gap-1.5">
+            {TARGETS.map((x) => (
+              <button
+                key={x.id}
+                type="button"
+                disabled={busy}
+                onClick={() => (cmpOn ? compare(x.id) : go(x.id))}
+                className={`py-2 rounded-xl border text-[11px] font-black leading-tight active:scale-95 disabled:opacity-40 ${box} ${cmpOn ? '!border-amber-500' : ''}`}
+              >
+                <div className="text-base leading-none">{x.ico}</div>
+                <div className="mt-0.5 truncate px-0.5">{ar ? x.ar : x.en}</div>
+              </button>
+            ))}
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => setCmpOn((v) => !v)}
+              title={ar ? 'مقارنة المحركات الثلاثة على أول فقرة' : 'Compare 3 engines on the first paragraph'}
+              className={`py-2 rounded-xl border text-[11px] font-black leading-tight active:scale-95 disabled:opacity-40 ${cmpOn ? 'bg-amber-500 text-slate-950 border-amber-400' : box}`}
+            >
+              <div className="text-base leading-none">⚖</div>
+              <div className="mt-0.5">{ar ? 'مقارنة' : 'Compare'}</div>
+            </button>
+          </div>
+          {cmpOn && <div className="text-[10px] font-bold text-amber-500">{ar ? 'اختر اللغة لمقارنة المحركات على أول فقرة (≤500 حرف؛ 3 طلبات، منها طلب Gemini واحد).' : 'Pick a language to compare on the first paragraph (3 requests, 1 Gemini).'}</div>}
+
+          {busy && (
+            <div className={`flex items-center gap-2 p-2 rounded-xl border ${box}`}>
+              <div className="w-3.5 h-3.5 border-2 border-emerald-500 border-t-transparent rounded-full animate-spin shrink-0" />
+              <span className="flex-1 min-w-0 text-[11px] font-bold truncate">{msg || (ar ? `جارٍ الترجمة بمحرك ${ENG_NAME[eng]}...` : 'Translating...')} · {elapsed}{ar ? 'ث' : 's'}</span>
+              <button type="button" onClick={stop} className="shrink-0 px-2.5 py-1.5 rounded-lg bg-rose-600 text-white text-[11px] font-black flex items-center gap-1 active:scale-95">
+                <Square className="w-3 h-3" fill="currentColor" />{ar ? 'إيقاف' : 'Stop'}
+              </button>
+            </div>
+          )}
+
+          {err && <div className={`p-2 rounded-xl border text-[11px] font-bold ${isDarkMode ? 'bg-rose-950/50 border-rose-800 text-rose-300' : 'bg-rose-50 border-rose-200 text-rose-700'}`}>{err}</div>}
+
+          {res && (
+            <div className={`p-2 rounded-xl border space-y-1.5 ${res.warn ? (isDarkMode ? 'bg-amber-950/40 border-amber-600/50' : 'bg-amber-50 border-amber-300') : (isDarkMode ? 'bg-emerald-950/40 border-emerald-700/50' : 'bg-emerald-50 border-emerald-300')}`}>
+              <div className="text-[11px] font-black">✓ {ENG_NAME[res.eng]} · {res.secs}{ar ? 'ث' : 's'} · {res.from} → {res.to} {ar ? 'حرف' : 'chars'}</div>
+              {res.warn && <div className="text-[11px] font-bold text-amber-500">⚠ {res.warn}</div>}
+              <div className="flex items-center gap-1.5">
+                <button type="button" onClick={undo} className={`flex-1 py-1.5 rounded-lg border text-[11px] font-black ${box}`}>↩ {ar ? 'استرجاع الأصل' : 'Restore original'}</button>
+                <button type="button" onClick={close} className="flex-1 py-1.5 rounded-lg bg-emerald-600 text-white text-[11px] font-black">{ar ? 'تم' : 'Done'}</button>
+              </div>
+            </div>
+          )}
+
+          {cmp && (
+            <div className="space-y-1.5">
+              {cmp.map((r) => (
+                <div key={r.eng} className={`p-2 rounded-xl border ${box}`}>
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[11px] font-black">{r.eng === 'google' ? '🌐 Google' : r.eng === 'poll' ? '🌸 Pollinations' : '✨ Gemini'}{r.state === 'ok' || r.state === 'err' ? ` · ${r.secs}${ar ? 'ث' : 's'}` : ''}</span>
+                    {r.state === 'ok' && (
+                      <button type="button" onClick={() => { saveTrEngine(r.eng); setCmp(null); }} className="px-2 py-0.5 rounded-lg bg-emerald-600 text-white text-[10px] font-black">{ar ? 'اعتمد' : 'Use'}</button>
+                    )}
+                  </div>
+                  <div dir="auto" className={`mt-1 text-[11px] leading-relaxed whitespace-pre-wrap max-h-28 overflow-y-auto ${r.state === 'err' ? 'text-rose-400' : ''}`}>
+                    {r.state === 'wait' ? '…' : r.state === 'run' ? (ar ? 'جارٍ…' : 'Running…') : r.text}
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+};
+>>>
+
+=== ملف جديد 2: components/TrEngineChips.tsx (أنشئه أو استبدل محتواه بهذا المحتوى حرفياً) ===
+<<<
+import React, { useEffect, useState } from 'react';
+import { TrEngine, loadTrEngine, saveTrEngine } from '../services/transcriptTranslateService';
+
+// اختيار محرك الترجمة (مشترك بين كل أماكن الترجمة؛ يُحفظ في المتصفح) — أربعة أعمدة متساوية تتسع للشاشة
+const LIST: { id: TrEngine; ico: string; ar: string; en: string; tipAr: string; tipEn: string }[] = [
+  { id: 'auto', ico: '🔁', ar: 'تلقائي', en: 'Auto', tipAr: 'Pollinations المجاني ثم Gemini احتياطاً', tipEn: 'Free Pollinations, then Gemini as backup' },
+  { id: 'google', ico: '🌐', ar: 'Google', en: 'Google', tipAr: 'Google المجاني فقط (فصحى/فرنسية/إنجليزية؛ بلا لهجات)', tipEn: 'Free Google only (no dialects)' },
+  { id: 'poll', ico: '🌸', ar: 'Poll', en: 'Poll', tipAr: 'Pollinations المجاني (يدعم اللهجات) بلا Gemini', tipEn: 'Free Pollinations (dialects) — no Gemini' },
+  { id: 'gemini', ico: '✨', ar: 'Gemini', en: 'Gemini', tipAr: 'Gemini فقط (يستهلك الحصة)', tipEn: 'Gemini only (uses quota)' }
+];
+
+export const TrEngineChips = ({ ar, isDarkMode }: { ar: boolean; isDarkMode: boolean }) => {
+  const [v, setV] = useState<TrEngine>(() => loadTrEngine());
+  useEffect(() => {
+    const h = () => setV(loadTrEngine());
+    window.addEventListener('hfd_tr_engine', h);
+    return () => window.removeEventListener('hfd_tr_engine', h);
+  }, []);
+  return (
+    <div role="group" aria-label={ar ? 'محرك الترجمة' : 'Translation engine'} className={`grid grid-cols-4 gap-0.5 p-0.5 rounded-lg border w-full ${isDarkMode ? 'border-slate-700 bg-slate-900' : 'border-slate-200 bg-white'}`}>
+      {LIST.map((e) => (
+        <button
+          key={e.id}
+          type="button"
+          title={ar ? e.tipAr : e.tipEn}
+          onClick={() => { setV(e.id); saveTrEngine(e.id); }}
+          className={`min-w-0 px-0.5 py-1 rounded-md text-[10px] font-black text-center truncate active:scale-95 ${v === e.id ? 'bg-emerald-600 text-white' : (isDarkMode ? 'text-slate-300' : 'text-slate-600')}`}
+        >
+          {e.ico} {ar ? e.ar : e.en}
+        </button>
+      ))}
+    </div>
+  );
+};
+>>>
+
+=== تعديل 1: services/transcriptTranslateService.ts ===
+النص القديم (حرفياً):
+<<<
+  if (!r.ok) return null;
+  const d = await r.json().catch(() => null);
+  const out = d && d.success && typeof d.text === 'string' ? d.text.trim() : '';
+  return out && out.length >= text.length * 0.2 ? out : null;
+}
+>>>
+يُستبدل بـ:
+<<<
+  const d = await r.json().catch(() => null);
+  if (!r.ok || !d || !d.success) { lastErr.google = `HTTP ${r.status}` + (d?.detail ? ' ' + d.detail : ''); return null; }
+  const out = typeof d.text === 'string' ? d.text.trim() : '';
+  if (!(out && out.length >= text.length * 0.2)) { lastErr.google = 'رد ناقص'; return null; }
+  return out;
+}
+>>>
+
+=== تعديل 2: services/transcriptTranslateService.ts ===
+النص القديم (حرفياً):
+<<<
+let llmTail: Promise<unknown> = Promise.resolve();
+>>>
+يُستبدل بـ:
+<<<
+// آخر سبب فشل لكل محرك مجاني (يُعرض للمستخدم بدل رسالة عامة)
+const lastErr = { google: '', poll: '' };
+let typedGen = 0;
+export const cancelTyped = () => { typedGen++; };
+let llmTail: Promise<unknown> = Promise.resolve();
+>>>
+
+=== تعديل 3: services/transcriptTranslateService.ts ===
+النص القديم (حرفياً):
+<<<
+    if (!r.ok) return null;
+    const d = await r.json().catch(() => null);
+    return d && d.success ? d.data : null;
+  } catch { return null; }
+>>>
+يُستبدل بـ:
+<<<
+    const d = await r.json().catch(() => null);
+    if (!r.ok || !d || !d.success) { lastErr.poll = d?.error ? String(d.error).slice(0, 120) : `HTTP ${r.status}`; return null; }
+    return d.data;
+  } catch (e: any) { lastErr.poll = String(e?.name === 'TimeoutError' || e?.name === 'AbortError' ? 'انتهت المهلة' : e?.message || e).slice(0, 80); return null; }
+>>>
+
+=== تعديل 4: services/transcriptTranslateService.ts ===
+النص القديم (حرفياً):
+<<<
+export async function freeTyped(text: string, target: string, eng: 'google' | 'poll'): Promise<{ text: string; failed: number }> {
+  const parts = splitForProofread(text, 3500);
+  let out = '';
+  let failed = 0;
+  for (const p of parts) {
+    let r: string | null = null;
+    if (p.t.trim().length < 3) r = p.t;
+    else {
+      for (let a = 0; a < 2 && !r; a++) {
+        try { r = eng === 'google' ? await freeChunk(p.t, GOOGLE_TARGET[target] || 'ar') : await pollChunk(p.t, target); } catch { r = null; }
+      }
+    }
+    if (!r) { failed++; r = p.t; }
+    out += r + p.sep;
+  }
+  return { text: out.trim(), failed };
+}
+>>>
+يُستبدل بـ:
+<<<
+export async function freeTyped(text: string, target: string, eng: 'google' | 'poll'): Promise<{ text: string; failed: number; reason: string }> {
+  const parts = splitForProofread(text, 3500);
+  const gen = typedGen;
+  let out = '';
+  let failed = 0;
+  let reason = '';
+  for (const p of parts) {
+    let r: string | null = null;
+    if (typedGen !== gen) { failed++; reason = 'أُوقفت'; out += p.t + p.sep; continue; }
+    if (p.t.trim().length < 3) r = p.t;
+    else {
+      for (let a = 0; a < 2 && !r && typedGen === gen; a++) {
+        try { r = eng === 'google' ? await freeChunk(p.t, GOOGLE_TARGET[target] || 'ar') : await pollChunk(p.t, target); } catch (e: any) { r = null; lastErr[eng] = String(e?.name === 'TimeoutError' ? 'انتهت المهلة' : e?.message || e).slice(0, 80); }
+      }
+    }
+    if (!r) { failed++; reason = lastErr[eng] || reason; r = p.t; }
+    out += r + p.sep;
+  }
+  return { text: out.trim(), failed, reason };
+}
+>>>
+
+=== تعديل 5: services/transcriptTranslateService.ts ===
+النص القديم (حرفياً):
+<<<
+  const aiOk = eng === 'auto' || eng === 'gemini';
+  let freeOn = eng !== 'gemini';
+
+>>>
+يُستبدل بـ:
+<<<
+  const aiOk = eng === 'auto' || eng === 'gemini';
+  const useP = eng === 'poll' || eng === 'auto';
+  let freeOn = eng !== 'gemini';
+
+>>>
+
+=== تعديل 6: services/transcriptTranslateService.ts ===
+النص القديم (حرفياً):
+<<<
+  const aiOk = eng === 'auto' || eng === 'gemini';
+  let freeOn = eng !== 'gemini', freeFails
+>>>
+يُستبدل بـ:
+<<<
+  const aiOk = eng === 'auto' || eng === 'gemini';
+  const useP = eng === 'poll' || eng === 'auto';
+  let freeOn = eng !== 'gemini', freeFails
+>>>
+
+=== تعديل 7: services/transcriptTranslateService.ts ===
+النص القديم (حرفياً):
+<<<
+const f = eng === 'poll' ? await pollChunk(c.t, lang) : await freeChunk(c.t, lang);
+>>>
+يُستبدل بـ:
+<<<
+const f = useP ? await pollChunk(c.t, lang) : await freeChunk(c.t, lang);
+>>>
+
+=== تعديل 8: services/transcriptTranslateService.ts ===
+النص القديم (حرفياً):
+<<<
+        if (eng === 'poll') {
+          const pl
+>>>
+يُستبدل بـ:
+<<<
+        if (useP) {
+          const pl
+>>>
+
+=== تعديل 9: services/transcriptTranslateService.ts ===
+النص القديم (حرفياً):
+<<<
+const f = eng === 'poll' ? null : await freeChunk(
+>>>
+يُستبدل بـ:
+<<<
+const f = useP ? null : await freeChunk(
+>>>
+
+=== تعديل 10: services/transcriptTranslateService.ts ===
+النص القديم (حرفياً):
+<<<
+        else if (eng !== 'poll') {
+          // عدد الأسطر
+>>>
+يُستبدل بـ:
+<<<
+        else if (!useP) {
+          // عدد الأسطر
+>>>
+
+=== تعديل 11: server.ts ===
+النص القديم (حرفياً):
+<<<
+      return res.status(502).json({ success: false, error: 'تعذرت الترجمة المجانية' });
+>>>
+يُستبدل بـ:
+<<<
+      return res.status(502).json({ success: false, error: 'تعذرت الترجمة المجانية', detail: String(err?.message || err).slice(0, 80) });
+>>>
+
+=== تعديل 12: services/androidVoiceEngine.ts ===
+النص القديم (حرفياً):
+<<<
+import { loadTrEngine, freeTyped, GOOGLE_TARGET } from './transcriptTranslateService';
+>>>
+يُستبدل بـ:
+<<<
+import { loadTrEngine, freeTyped, GOOGLE_TARGET, TrEngine } from './transcriptTranslateService';
+>>>
+
+=== تعديل 13: services/androidVoiceEngine.ts ===
+النص القديم (حرفياً):
+<<<
+    targetLanguage: 'ar_standard' | 'ar_morocco' | 'ar_egypt' | 'ar_saudi' | 'fr' | 'en' | 'nl_be'
+  ): Promise<string> {
+    if (!text.trim()) return '';
+    // محرك مجاني مختار (Google أو Pollinations): بلا Gemini؛ أي جزء يفشل يُوقف العملية بدل نص مختلط
+    const trEng = loadTrEngine();
+    if (trEng === 'google' || trEng === 'poll') {
+      if (trEng === 'google' && !GOOGLE_TARGET[targetLanguage]) {
+        throw new Error('Google المجاني لا يدعم هذه اللهجة. اختر Poll أو Gemini من أزرار المحرك.');
+      }
+      const fr = await freeTyped(text, targetLanguage, trEng);
+      if (fr.failed) throw new Error(`تعذّرت ترجمة ${fr.failed} جزء بمحرك ${trEng === 'google' ? 'Google' : 'Pollinations'}. أعد المحاولة أو غيّر المحرك.`);
+      return fr.text;
+    }
+>>>
+يُستبدل بـ:
+<<<
+    targetLanguage: 'ar_standard' | 'ar_morocco' | 'ar_egypt' | 'ar_saudi' | 'fr' | 'en' | 'nl_be',
+    engineOverride?: TrEngine
+  ): Promise<string> {
+    if (!text.trim()) return '';
+    // الاختيار الصريح (Google/Poll) لا يتحوّل بصمت؛ «تلقائي» = Pollinations ثم Gemini عند الفشل
+    const trEng = engineOverride || loadTrEngine();
+    if (trEng === 'google' && !GOOGLE_TARGET[targetLanguage]) {
+      throw new Error('Google المجاني لا يدعم هذه اللهجة. اختر Poll أو Gemini من أزرار المحرك.');
+    }
+    if (trEng === 'google' || trEng === 'poll' || trEng === 'auto') {
+      const fr = await freeTyped(text, targetLanguage, trEng === 'google' ? 'google' : 'poll');
+      if (!fr.failed) return fr.text;
+      if (trEng !== 'auto') throw new Error(`تعذّرت ترجمة ${fr.failed} جزء بمحرك ${trEng === 'google' ? 'Google' : 'Pollinations'}${fr.reason ? ' (' + fr.reason + ')' : ''}. أعد المحاولة أو غيّر المحرك.`);
+    }
+>>>
+
+=== تعديل 14: services/androidVoiceEngine.ts ===
+النص القديم (حرفياً):
+<<<
+    let failedParts = 0;
+
+>>>
+يُستبدل بـ:
+<<<
+    let failedParts = 0;
+    let failReason = '';
+
+>>>
+
+=== تعديل 15: services/androidVoiceEngine.ts ===
+النص القديم (حرفياً):
+<<<
+      if (trEng === 'google' || trEng === 'poll') {
+        const fr = await freeTyped(chunk, targetLanguage, trEng);
+        failedParts += fr.failed;
+        translatedChunk = fr.text;
+      } else
+      try {
+>>>
+يُستبدل بـ:
+<<<
+      let doneFree = false;
+      if (trEng === 'google' || trEng === 'poll' || trEng === 'auto') {
+        const fr = await freeTyped(chunk, targetLanguage, trEng === 'google' ? 'google' : 'poll');
+        if (!fr.failed || trEng !== 'auto') {
+          failedParts += fr.failed;
+          if (fr.reason) failReason = fr.reason;
+          translatedChunk = fr.text;
+          doneFree = true;
+        }
+      }
+      if (!doneFree)
+      try {
+>>>
+
+=== تعديل 16: services/androidVoiceEngine.ts ===
+النص القديم (حرفياً):
+<<<
+warningMessage = `⚠️ تعذّرت ترجمة ${failedParts} جزء بالمحرك المختار وبقي بلغته الأصلية؛ أعد الترجمة أو بدّل المحرك.`;
+>>>
+يُستبدل بـ:
+<<<
+warningMessage = `⚠️ تعذّرت ترجمة ${failedParts} جزء بالمحرك المختار${failReason ? ' (' + failReason + ')' : ''} وبقي بلغته الأصلية؛ أعد الترجمة أو بدّل المحرك.`;
+>>>
+
+=== تعديل 17: App.tsx ===
+النص القديم (حرفياً):
+<<<
+          {/* Instant / Full Literal Translation Panel (Reveals when clicked) */}
+          {showTranslateOptions && (
+            <div className={`p-3.5 sm:p-4 rounded-2xl border transition-all animate-in fade-in slide-in-from-top-1 space-y-3 ${
+              isDarkMode ? 'bg-slate-950/90 border-emerald-800/50' : 'bg-emerald-50/80 border-emerald-200 shadow-xs'
+            }`}>
+              {/* Header & Mode Switcher */}
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 px-1">
+                <div className="flex items-center gap-2">
+                  <Languages className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                  <span className={`text-xs font-black ${
+                    isDarkMode ? 'text-emerald-300' : 'text-emerald-900'
+                  }`}>
+                    {lang === 'ar' ? 'خيارات الترجمة الذكية:' : 'Smart Translation Options:'}
+                  </span>
+                </div>
+
+                <button type="button" onClick={() => setIsDubOpen(true)} className="py-1 px-2.5 rounded-lg text-[11px] font-extrabold bg-indigo-600 text-white">🎙️ دبلجة</button>
+
+                <TrEngineChips ar={lang === 'ar'} isDarkMode={isDarkMode} />
+
+                {/* Mode Switch Toggle: ترجمة كاملة (بدون اختصار) vs ترجمة سريعة */}
+                <div className={`flex items-center gap-1 p-1 rounded-xl border ${
+                  isDarkMode ? 'bg-slate-900 border-emerald-500/20' : 'bg-white/90 border-emerald-200 shadow-2xs'
+                }`}>
+                  <button
+                    type="button"
+                    onClick={() => setTranslateMode('full_literal')}
+                    className={`py-1 px-2.5 rounded-lg text-[11px] font-extrabold transition-all flex items-center gap-1 ${
+                      translateMode === 'full_literal'
+                        ? 'bg-emerald-600 text-white shadow-xs'
+                        : isDarkMode ? 'text-slate-300 hover:text-white' : 'text-gray-700 hover:text-gray-900'
+                    }`}
+                  >
+                    <span>📜</span>
+                    <span>{lang === 'ar' ? 'ترجمة كاملة (بدون اختصار)' : 'Full Literal (No cuts)'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setTranslateMode('instant')}
+                    className={`py-1 px-2.5 rounded-lg text-[11px] font-extrabold transition-all flex items-center gap-1 ${
+                      translateMode === 'instant'
+                        ? 'bg-emerald-600 text-white shadow-xs'
+                        : isDarkMode ? 'text-slate-300 hover:text-white' : 'text-gray-700 hover:text-gray-900'
+                    }`}
+                  >
+                    <span>⚡</span>
+                    <span>{lang === 'ar' ? 'ترجمة فورية' : 'Instant'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setShowTranslateOptions(false)}
+                    className="text-xs text-gray-500 hover:text-gray-800 dark:text-slate-400 dark:hover:text-slate-200 font-bold px-1.5"
+                    title={lang === 'ar' ? 'إغلاق' : 'Close'}
+                  >
+                    ✕
+                  </button>
+                </div>
+              </div>
+
+              {/* Mode Description */}
+              <p 
+                style={{ color: isDarkMode ? '#a7f3d0' : '#0f172a' }}
+                className={`text-xs font-bold leading-relaxed px-1 ${
+                  isDarkMode ? '!text-emerald-200 text-emerald-200' : '!text-slate-900 text-slate-900 !opacity-100'
+                }`}
+              >
+                {translateMode === 'full_literal'
+                  ? (lang === 'ar' 
+                      ? '📜 وضع الترجمة الكاملة: معالجة فائقة السرعة للأجزاء الطويلة (تبدأ من 12,000 حرف/دفعة) دون أي اختصار أو تلخيص أو حذف.'
+                      : 'Full Literal Mode: Ultra-fast high-capacity batches (starting from 12,000 chars) without cuts or summarization.')
+                  : (lang === 'ar'
+                      ? '⚡ وضع الترجمة السريعة المباشرة للنصوص القصيرة والمتوسطة.'
+                      : 'Instant Translation Mode for quick inputs.')}
+              </p>
+
+              {/* Translation Progress Indicator */}
+              {isTranslating && translateProgressMsg && (
+                <div className={`p-2.5 rounded-xl border flex items-center gap-2 text-[11px] font-extrabold animate-pulse ${
+                  isDarkMode
+                    ? 'bg-emerald-950/70 border-emerald-500/50 text-emerald-300'
+                    : 'bg-emerald-100/90 border-emerald-400 text-emerald-950 !text-emerald-950 shadow-xs'
+                }`}>
+                  <div className={`w-3.5 h-3.5 border-2 border-t-transparent rounded-full animate-spin shrink-0 ${
+                    isDarkMode ? 'border-emerald-400' : 'border-emerald-800'
+                  }`} />
+                  <span className={isDarkMode ? 'text-emerald-300' : 'text-emerald-950 !text-emerald-950 font-black'}>
+                    {translateProgressMsg}
+                  </span>
+                </div>
+              )}
+
+              {/* Target Languages Grid */}
+              <div className="grid grid-cols-2 sm:grid-cols-4 md:grid-cols-7 gap-1.5">
+                {[
+                  { key: 'ar_standard', label: t.translateTargets.ar_standard },
+                  { key: 'ar_morocco', label: t.translateTargets.ar_morocco },
+                  { key: 'ar_egypt', label: t.translateTargets.ar_egypt },
+                  { key: 'ar_saudi', label: t.translateTargets.ar_saudi },
+                  { key: 'fr', label: t.translateTargets.fr },
+                  { key: 'en', label: t.translateTargets.en },
+                  { key: 'nl_be', label: t.translateTargets.nl_be }
+                ].map((item) => (
+                  <button
+                    key={item.key}
+                    type="button"
+                    disabled={isTranslating}
+                    onClick={() => {
+                      if (translateMode === 'full_literal') {
+                        handleFullLiteralTranslate(item.key as any);
+                      } else {
+                        handleInstantTranslate(item.key as any);
+                      }
+                    }}
+                    className={`py-1.5 px-2 rounded-xl text-[11px] font-bold border transition-all active:scale-95 disabled:opacity-50 ${
+                      item.key === 'ar_morocco'
+                        ? isDarkMode ? 'bg-slate-900 hover:bg-slate-800 text-emerald-300 border-slate-700' : 'bg-white hover:bg-emerald-100 text-emerald-800 border-emerald-200'
+                        : item.key === 'nl_be'
+                        ? isDarkMode ? 'bg-slate-900 hover:bg-slate-800 text-amber-300 border-slate-700' : 'bg-white hover:bg-emerald-100 text-amber-800 border-emerald-200'
+                        : isDarkMode ? 'bg-slate-900 hover:bg-slate-800 text-slate-200 border-slate-700' : 'bg-white hover:bg-emerald-100 text-slate-800 border-emerald-200'
+                    }`}
+                  >
+                    {item.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+>>>
+يُستبدل بـ:
+<<<
+          {/* نافذة الترجمة المستقلة (اختيار المحرك، فورية/كاملة، إيقاف، مقارنة) */}
+          <TranslateModal
+            isOpen={showTranslateOptions}
+            onClose={() => setShowTranslateOptions(false)}
+            lang={lang}
+            isDarkMode={isDarkMode}
+            getText={() => inputText}
+            onDub={() => setIsDubOpen(true)}
+            onApply={(txt, target) => {
+              setInputText(txt);
+              if (target === 'fr') setSelectedDialect('fr');
+              else if (target === 'ar_morocco') setSelectedDialect('ar_morocco');
+              else if (target === 'ar_egypt') setSelectedDialect('ar_egypt');
+              else if (target === 'ar_saudi') setSelectedDialect('ar_saudi');
+              else if (target === 'ar_standard') setSelectedDialect('ar_standard');
+              try {
+                const cur = localStorage.getItem('hfd_autosave_state');
+                const parsed = cur ? JSON.parse(cur) : {};
+                parsed.inputText = txt;
+                parsed.savedAt = Date.now();
+                localStorage.setItem('hfd_autosave_state', JSON.stringify(parsed));
+              } catch { /* ignore */ }
+            }}
+          />
+>>>
+
+=== تعديل 18: App.tsx ===
+النص القديم (حرفياً):
+<<<
+import { TrEngineChips } from './components/TrEngineChips';
+>>>
+يُستبدل بـ:
+<<<
+import { TrEngineChips } from './components/TrEngineChips';
+import { TranslateModal } from './components/TranslateModal';
+>>>
+
+بعد التطبيق شغّل البناء (build) وأبلغني بسطرين فقط: نجح/فشل + أرقام التعديلات التي طبّقتها فعلاً وأرقام ما تخطيته. 
