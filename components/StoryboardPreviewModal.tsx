@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { SbDraft, SbLibEntry, fetchStoryboard, guideToText, saveSbDraft, clearSbDraft, sbLibList, sbLibSave, sbLibFind, sbLibDelete, ensureMore, shotCount, SB_SEC_CHOICES, NEURONS_PER_IMAGE, CF_DAILY_NEURONS, normShotsMode } from '../services/storyboardService';
 import { VISUAL_STYLES, sbParts, sbApply, sbStrip } from '../services/visualStyles';
+import { useAwake } from '../services/keepAwake';
 
 interface Props {
   draft: SbDraft | null;
@@ -29,7 +30,9 @@ export default function StoryboardPreviewModal({ draft, onClose, onGenerate, lan
   const [noPeople, setNoPeople] = useState<boolean>(() => { try { return localStorage.getItem('hfd_sb_nopeople') !== '0'; } catch { return true; } });
   const [shotsMode, setShotsMode] = useState<string>(() => { try { return normShotsMode(localStorage.getItem('hfd_sb_shots')); } catch { return 'auto'; } });
   const [story, setStory] = useState<boolean>(() => { try { return localStorage.getItem('hfd_sb_story') !== '0'; } catch { return true; } });
+  const [server, setServer] = useState<string>(() => { try { return localStorage.getItem('hfd_sb_server') || 'auto'; } catch { return 'auto'; } });
   const abortRef = useRef<AbortController | null>(null);
+  useAwake(status === 'running');
   const startedFor = useRef<SbDraft | null>(null);
 
   const analyse = async (items: SbDraft['items'], islamic: boolean) => {
@@ -45,7 +48,7 @@ export default function StoryboardPreviewModal({ draft, onClose, onGenerate, lan
     const t0 = Date.now();
     console.log('[sb] analysis started, scenes=' + items.length);
     try {
-      const r = await fetchStoryboard(items.map((i) => i.sentenceText), islamic, ctl.signal, { shots: items.map((i) => shotCount(i, shotsMode)), story, people: !noPeople });
+      const r = await fetchStoryboard(items.map((i) => i.sentenceText), islamic, ctl.signal, { shots: items.map((i) => shotCount(i, shotsMode)), story, people: !noPeople, server });
       if (ctl.signal.aborted) return;
       setLocal((p) => {
         if (!p) return p;
@@ -221,13 +224,13 @@ export default function StoryboardPreviewModal({ draft, onClose, onGenerate, lan
           <button type="button" onClick={close} className="w-9 h-9 rounded-full bg-zinc-800 text-zinc-300 text-lg active:scale-95" aria-label="close">✕</button>
         </div>
 
-        <div className={`rounded-xl border px-3 py-2 text-xs flex items-center justify-between gap-2 ${
+        <div className={`rounded-xl border px-3 py-2 text-xs flex flex-wrap items-center justify-between gap-2 ${
           running ? 'bg-purple-950/50 border-purple-700/60 text-purple-100'
             : status === 'error' ? 'bg-rose-950/50 border-rose-700/60 text-rose-100'
               : status === 'done' ? 'bg-emerald-950/40 border-emerald-700/50 text-emerald-100'
                 : 'bg-zinc-900 border-zinc-700 text-zinc-300'
         }`}>
-          <span className="font-bold leading-snug">
+          <span className="font-bold leading-snug min-w-0 flex-1 [overflow-wrap:anywhere]">
             {running
               ? (ar ? `🎬 المخرج يحلّل النص… ${secs} ث` : `🎬 Director is analysing… ${secs}s`)
               : status === 'done'
@@ -248,9 +251,28 @@ export default function StoryboardPreviewModal({ draft, onClose, onGenerate, lan
               onClick={() => analyse(local.items, local.islamic)}
               className="shrink-0 px-2 py-1 rounded-lg bg-zinc-800 border border-zinc-600 text-zinc-100 text-[11px] font-bold active:scale-95"
             >
-              {ar ? '🔄 تحليل (طلب Gemini)' : '🔄 Analyse (1 Gemini call)'}
+              {ar ? '🔄 تحليل' : '🔄 Analyse'}
             </button>
           )}
+        </div>
+
+        <div className="flex flex-col gap-1">
+          <div className="text-[11px] text-zinc-400 font-bold">{ar ? '🖥 خادم التحليل' : '🖥 Analysis server'}</div>
+          <div className="grid grid-cols-4 gap-1">
+            {[
+              { id: 'auto', t: ar ? 'تلقائي' : 'Auto' },
+              { id: 'pollinations', t: 'Pollinations' },
+              { id: 'cloudflare', t: 'Cloudflare' },
+              { id: 'gemini', t: 'Gemini' }
+            ].map((s) => (
+              <button key={s.id} type="button" aria-pressed={server === s.id} disabled={running}
+                onClick={() => { setServer(s.id); try { localStorage.setItem('hfd_sb_server', s.id); } catch { /* ignore */ } }}
+                className={`min-h-[34px] px-0.5 rounded-lg border text-[10px] font-bold truncate disabled:opacity-40 active:scale-95 ${server === s.id ? 'bg-sky-700 border-sky-400 text-white' : 'bg-zinc-900 border-zinc-700 text-zinc-300'}`}>
+                {s.t}
+              </button>
+            ))}
+          </div>
+          <div className="text-[10px] text-zinc-500">{ar ? 'تلقائي: Pollinations ثم Cloudflare ثم Gemini (احتياطي). Gemini يستهلك من حصتك.' : 'Auto: Pollinations → Cloudflare → Gemini (fallback).'}</div>
         </div>
 
         <div className="flex gap-2">
@@ -269,7 +291,7 @@ export default function StoryboardPreviewModal({ draft, onClose, onGenerate, lan
               <div key={e.key} className="flex items-center gap-2 rounded-lg bg-zinc-950 border border-zinc-800 p-2">
                 <div className="min-w-0 flex-1 text-[11px]">
                   <div className="truncate text-zinc-200 font-bold" dir="auto">{e.title || '—'}</div>
-                  <div className="text-zinc-500">{ar ? `${e.count} مشهد · ` : `${e.count} scenes · `}{new Date(e.savedAt).toLocaleString()}</div>
+                  <div className="text-zinc-500">{ar ? `المشاهد: ${e.count} · ` : `${e.count} scenes · `}{new Date(e.savedAt).toLocaleString()}</div>
                 </div>
                 <button type="button" onClick={() => openEntry(e)} className="shrink-0 px-2 py-1 rounded-lg bg-purple-600 text-white text-[11px] font-bold active:scale-95">{ar ? 'فتح' : 'Open'}</button>
                 <button type="button" onClick={() => setLib(sbLibDelete(e.key))} className="shrink-0 w-8 h-8 rounded-lg bg-rose-900/60 text-rose-200 active:scale-95" aria-label="delete">🗑</button>

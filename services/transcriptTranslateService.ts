@@ -135,7 +135,7 @@ export const pollChunk = (text: string, target: string): Promise<string | null> 
   const out = typeof d?.text === 'string' ? d.text.trim() : '';
   if (!out) return null;
   const b = baseOf(target);
-  if (b !== 'ar' && arabicShare(out) > 0.02) { lastErr.poll = 'بقيت أجزاء عربية دون ترجمة'; return null; }
+  if (b !== 'ar' && arabicShare(out) > 0.08) { lastErr.poll = 'بقيت أجزاء عربية دون ترجمة'; return null; }
   if (out.length > 200 && (b === 'ar' || b === 'fr' || b === 'en') && !looksLike(out, b)) return null;
   return out;
 });
@@ -143,7 +143,7 @@ export const pollChunk = (text: string, target: string): Promise<string | null> 
 export const pollLines = (lines: string[], target: string): Promise<string[] | null> => serial(async () => {
   const d = await llmCall({ mode: 'lines', lines, target });
   const arr: string[] | null = Array.isArray(d?.lines) && d.lines.length === lines.length ? d.lines.map((x: any) => String(x)) : null;
-  if (arr && baseOf(target) !== 'ar' && arabicShare(arr.join(' ')) > 0.02) { lastErr.poll = 'بقيت أجزاء عربية دون ترجمة'; return null; }
+  if (arr && baseOf(target) !== 'ar' && arabicShare(arr.join(' ')) > 0.08) { lastErr.poll = 'بقيت أجزاء عربية دون ترجمة'; return null; }
   return arr;
 });
 
@@ -260,7 +260,8 @@ export async function translateSegments(
   segments: string[],
   lang: ImportLang,
   onProgress?: (done: number, total: number, partial: string[]) => void,
-  shouldCancel?: () => boolean
+  shouldCancel?: () => boolean,
+  opts?: { noAi?: boolean } // noAi: استدعاء تلقائي (معاينة/تصدير): مجاني فقط ما لم يختر المستخدم Gemini صراحةً
 ): Promise<SegResult> {
   const clean = segments.map((s) => s.replace(/\s*\n\s*/g, ' ').trim());
   const out = clean.slice();
@@ -276,7 +277,7 @@ export async function translateSegments(
   });
   if (cur.length) batches.push(cur);
   const eng = loadTrEngine();
-  const aiOk = eng === 'auto' || eng === 'gemini';
+  const aiOk = eng === 'gemini' || (eng === 'auto' && !opts?.noAi);
   const useP = eng === 'poll';
   let freeOn = eng !== 'gemini', freeFails = 0, aiFails = 0, viaFree = 0, viaAi = 0, skipped = 0, processed = 0, stopped = false;
   cancelRequested = false;

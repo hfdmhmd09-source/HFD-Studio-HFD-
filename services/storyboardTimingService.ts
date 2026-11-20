@@ -4,6 +4,7 @@
 // يقوم بحساب الفترات الزمنية ديناميكياً (15ث، 20ث، 35ث، 75ث) لمنع تكدس مئات الصور
 // مجهز ومربوط بنسبة 100% مع محركات السيرفر والعميل لتأمين الذاكرة المؤقتة
 // ============================================================================
+import { stripCues } from './cueStrip';
 
 export interface TimedSrtEntry {
   start: number;
@@ -69,9 +70,7 @@ export function getLastSrtTimestamp(srtContent?: string | null): number | null {
  */
 export function getCleanSpeechWords(text: string): string[] {
   if (!text) return [];
-  let cleaned = text
-    .replace(/\[[\s\S]*?\]/g, ' ')
-    .replace(/\([\s\S]*?\)/g, ' ');
+  let cleaned = stripCues(text);
 
   // التشكيل وعلامات القرآن
   cleaned = cleaned.replace(/[\u064B-\u065F\u0670\u06D6-\u06DC\u06DF-\u06E8\u06EA-\u06ED]/g, '');

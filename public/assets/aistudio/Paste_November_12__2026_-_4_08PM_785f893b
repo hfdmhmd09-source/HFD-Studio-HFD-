@@ -1,0 +1,629 @@
+[هوك 9] نفّذ فعلياً (لا تكتفِ بالشرح): طبّق 24 تعديلاً حرفياً بالترتيب. المهمة: لغة الهوك + محرك صوت الهوك (مثل صوتي/مجاني/Gemini) + إعادة تنظيم مربعات الافتتاح والشكل والعلامة بتبويبات صغيرة. لا تغيّر شيئاً آخر.
+
+=== تعديل 1: services/hook.ts ===
+النص القديم (حرفياً):
+<<<
+place: HookPlace; pre: number; voice: boolean }
+>>>
+يُستبدل بـ:
+<<<
+place: HookPlace; pre: number; voice: boolean; eng: 'auto' | 'free' | 'gemini' }
+>>>
+
+=== تعديل 2: services/hook.ts ===
+النص القديم (حرفياً):
+<<<
+      voice: o?.voice === true,
+    };
+>>>
+يُستبدل بـ:
+<<<
+      voice: o?.voice === true,
+      eng: o?.eng === 'free' || o?.eng === 'gemini' ? o.eng : 'auto',
+    };
+>>>
+
+=== تعديل 3: services/hook.ts ===
+النص القديم (حرفياً):
+<<<
+pre: 3, voice: false }; }
+>>>
+يُستبدل بـ:
+<<<
+pre: 3, voice: false, eng: 'auto' }; }
+>>>
+
+=== تعديل 4: server/hookSuggest.ts ===
+النص القديم (حرفياً):
+<<<
+from the Arabic script below.
+>>>
+يُستبدل بـ:
+<<<
+from the script below.
+>>>
+
+=== تعديل 5: server/hookSuggest.ts ===
+النص القديم (حرفياً):
+<<<
+exactly 3 hooks in Arabic, each
+>>>
+يُستبدل بـ:
+<<<
+exactly 3 hooks written in the SAME language as the script (Arabic stays Arabic, French stays French, English stays English; never translate), each
+>>>
+
+=== تعديل 6: services/androidVoiceEngine.ts ===
+النص القديم (حرفياً):
+<<<
+    const rawVoiceBuffer = concatenateAudioBuffers(segmentBuffers, 24000);
+
+>>>
+يُستبدل بـ:
+<<<
+    const rawVoiceBuffer = concatenateAudioBuffers(segmentBuffers, 24000);
+    try { const lt = JSON.parse(localStorage.getItem('hfd_last_tts') || '{}'); lt.eng = usedEngines.has('gemini') ? 'gemini' : 'edge'; lt.gem = chosenVoice; localStorage.setItem('hfd_last_tts', JSON.stringify(lt)); } catch {}
+
+>>>
+
+=== تعديل 7: services/androidVoiceEngine.ts ===
+النص القديم (حرفياً):
+<<<
+  /** صوت Edge المجاني لمقطع: طلب لكل ≤3400 حرف، ثم دمج */
+
+>>>
+يُستبدل بـ:
+<<<
+  /** صوت قصير للهوك: مجاني (edge) أو Gemini (طلب واحد)؛ يُرجع WAV ومدته */
+  async hookSpeech(text: string, o: { engine: 'edge' | 'gemini'; gem: string; target: string; voice?: string; provider?: string; gender: 'm' | 'f' }): Promise<{ blob: Blob; dur: number; engine: string }> {
+    let used = '';
+    const buf = await this.generateSingleSegmentAudio(text, o.gem || 'Charon', 1, {
+      engine: o.engine, target: o.target, voice: o.voice, provider: o.provider, gender: o.gender,
+      onEngine: (e) => { used = e; }
+    });
+    return { blob: audioBufferToWavBlob(buf), dur: buf.duration, engine: used || o.engine };
+  }
+
+  /** صوت Edge المجاني لمقطع: طلب لكل ≤3400 حرف، ثم دمج */
+
+>>>
+
+=== تعديل 8: services/videoExportService.ts ===
+النص القديم (حرفياً):
+<<<
+await getHookVoice(hookTitle);
+>>>
+يُستبدل بـ:
+<<<
+await getHookVoice(hookTitle, loadHook().eng);
+>>>
+
+=== تعديل 9: components/FieldBox.tsx ===
+النص القديم (حرفياً):
+<<<
+grid?: boolean; multi?: boolean;
+>>>
+يُستبدل بـ:
+<<<
+grid?: boolean; inline?: boolean; multi?: boolean;
+>>>
+
+=== تعديل 10: components/FieldBox.tsx ===
+النص القديم (حرفياً):
+<<<
+isDarkMode, grid, label, hint, className = '', children }: Props) => {
+>>>
+يُستبدل بـ:
+<<<
+isDarkMode, grid, inline, label, hint, className = '', children }: Props) => {
+>>>
+
+=== تعديل 11: components/FieldBox.tsx ===
+النص القديم (حرفياً):
+<<<
+  if (grid) return (<>{btns(
+>>>
+يُستبدل بـ:
+<<<
+  if (inline) return (<div className={`flex items-stretch gap-1 min-w-0 ${className}`}><div className="flex-1 min-w-0">{children}</div>{btns('w-9 min-h-[34px] text-[12px] shrink-0')}</div>);
+  if (grid) return (<>{btns(
+>>>
+
+=== تعديل 12: components/PublishExtras.tsx ===
+النص القديم (حرفياً):
+<<<
+isDarkMode: boolean; onToast
+>>>
+يُستبدل بـ:
+<<<
+isDarkMode: boolean; part?: 'wm' | 'more'; onToast
+>>>
+
+=== تعديل 13: components/PublishExtras.tsx ===
+النص القديم (حرفياً):
+<<<
+  const [open, setOpen] = useState(false);
+
+>>>
+يُستبدل بـ:
+<<<
+  const open = true;
+
+>>>
+
+=== تعديل 14: components/PublishExtras.tsx ===
+النص القديم (حرفياً):
+<<<
+      <button type="button" onClick={() => setOpen(!open)}
+        className={`w-full min-h-[36px] rounded-xl border text-[11px] font-black flex items-center justify-between px-3 active:scale-95 ${dark ? 'bg-slate-900 border-slate-700 text-slate-100' : 'bg-white border-slate-300 text-slate-800'}`}>
+        <span>{p.ar ? '🎁 إضافات النشر (علامة · غلاف · ترجمة ثنائية)' : '🎁 Publish extras'}</span><span>{open ? '▲' : '▼'}</span>
+      </button>
+
+>>>
+يُستبدل بـ:
+<<<
+(احذف النص القديم كاملاً بلا بديل)
+>>>
+
+=== تعديل 15: components/PublishExtras.tsx ===
+النص القديم (حرفياً):
+<<<
+          <div className="space-y-1">
+            <div className={sub}>{p.ar ? '💧 علامة مائية على الفيديو' : '💧 Watermark'}</div>
+
+>>>
+يُستبدل بـ:
+<<<
+          {p.part !== 'more' && (
+          <div className="space-y-1">
+            <div className={sub}>{p.ar ? '💧 علامة مائية على الفيديو' : '💧 Watermark'}</div>
+
+>>>
+
+=== تعديل 16: components/PublishExtras.tsx ===
+النص القديم (حرفياً):
+<<<
+          </div>
+          <div className="space-y-1">
+            <div className={sub}>{p.ar ? '🖼 صورة الغلاف' : '🖼 Cover image'}</div>
+
+>>>
+يُستبدل بـ:
+<<<
+          </div>)}
+          {p.part !== 'wm' && (<>
+          <div className="space-y-1">
+            <div className={sub}>{p.ar ? '🖼 صورة الغلاف' : '🖼 Cover image'}</div>
+
+>>>
+
+=== تعديل 17: components/PublishExtras.tsx ===
+النص القديم (حرفياً):
+<<<
+          </div>
+        </div>
+      )}
+
+>>>
+يُستبدل بـ:
+<<<
+          </div>
+          </>)}
+        </div>
+      )}
+
+>>>
+
+=== تعديل 18: App.tsx ===
+النص القديم (حرفياً):
+<<<
+${span === 4 ? 'col-span-4' : span === 3 ? 'col-span-3' : 'col-span-2'}
+>>>
+يُستبدل بـ:
+<<<
+${span === 6 ? 'col-span-6' : span === 4 ? 'col-span-4' : span === 3 ? 'col-span-3' : 'col-span-2'}
+>>>
+
+=== تعديل 19: App.tsx ===
+النص القديم (حرفياً):
+<<<
+                  {toggles.map((b) => (
+                    <button key={b.k} type="button" title={b.title} onClick={b.act} className={cls(b.span, b.on, 'blue')}>
+                      <span>{b.icon}</span><span className="truncate">{b.label}</span>
+                    </button>
+                  ))}
+
+>>>
+يُستبدل بـ:
+<<<
+                  <div className="col-span-6"><VTabBar group="look" isDarkMode={isDarkMode} tabs={[['t', lang === 'ar' ? '💬 الترجمة' : '💬 Subs'], ['v', lang === 'ar' ? '📐 العرض' : '📐 View']]} /></div>
+                  <VPane group="look" id="t" className="col-span-6 grid grid-cols-6 gap-1">
+                  {toggles.filter((b) => b.k === 'subs' || b.k === 'size').map((b) => (
+                    <button key={b.k} type="button" title={b.title} onClick={b.act} className={cls(3, b.on, 'blue')}>
+                      <span>{b.icon}</span><span className="truncate">{b.label}</span>
+                    </button>
+                  ))}
+
+>>>
+
+=== تعديل 20: App.tsx ===
+النص القديم (حرفياً):
+<<<
+                  <div className="col-span-6 text-[10px] font-black opacity-70 px-1 pt-0.5">{lang === 'ar' ? '📐 مقاس الفيديو · 🔊 الصوت' : '📐 Aspect · 🔊 Audio'}</div>
+
+>>>
+يُستبدل بـ:
+<<<
+                  </VPane>
+                  <VPane group="look" id="v" className="col-span-6 grid grid-cols-6 gap-1">
+                  {toggles.filter((b) => b.k !== 'subs' && b.k !== 'size').map((b) => (
+                    <button key={b.k} type="button" title={b.title} onClick={b.act} className={cls(b.k === 'motion' ? 6 : 3, b.on, 'blue')}>
+                      <span>{b.icon}</span><span className="truncate">{b.label}</span>
+                    </button>
+                  ))}
+                  <div className="col-span-6 text-[10px] font-black opacity-70 px-1 pt-0.5">{lang === 'ar' ? '📐 مقاس الفيديو · 🔊 الصوت' : '📐 Aspect · 🔊 Audio'}</div>
+
+>>>
+
+=== تعديل 21: App.tsx ===
+النص القديم (حرفياً):
+<<<
+                  </div>
+                  </VPane>
+                  <VPane id="open" className={`p-1.5 rounded-2xl border grid grid-cols-6 gap-1 select-none ${
+            isDarkMode ? 'bg-slate-950/70 border-slate-800' : 'bg-slate-50 border-slate-200/80'
+          }`}>
+
+>>>
+يُستبدل بـ:
+<<<
+                  </div>
+                  </VPane>
+                  </VPane>
+                  <VPane id="open">
+                  <VTabBar group="open" isDarkMode={isDarkMode} tabs={[['hook', lang === 'ar' ? '🪝 الهوك' : '🪝 Hook'], ['io', lang === 'ar' ? '🎞 مقدمة وختام' : '🎞 Intro/Outro']]} />
+                  <VPane group="open" id="hook"><HookBox ar={lang === 'ar'} isDarkMode={isDarkMode} text={inputText} hook={hook} onChange={setHook} sceneImgs={sceneItems.map((s: any) => s.imageUrl).filter(Boolean)} /></VPane>
+                  <VPane group="open" id="io" className={`p-1.5 rounded-2xl border grid grid-cols-6 gap-1 select-none ${
+            isDarkMode ? 'bg-slate-950/70 border-slate-800' : 'bg-slate-50 border-slate-200/80'
+          }`}>
+
+>>>
+
+=== تعديل 22: App.tsx ===
+النص القديم (حرفياً):
+<<<
+          <VPane id="open" className="">
+          <HookBox ar={lang === 'ar'} isDarkMode={isDarkMode} text={inputText} hook={hook} onChange={setHook} sceneImgs={sceneItems.map((s: any) => s.imageUrl).filter(Boolean)} />
+          </VPane>
+
+>>>
+يُستبدل بـ:
+<<<
+(احذف النص القديم كاملاً بلا بديل)
+>>>
+
+=== تعديل 23: App.tsx ===
+النص القديم (حرفياً):
+<<<
+                  </FieldBox>
+                  </VPane>
+                </>
+
+>>>
+يُستبدل بـ:
+<<<
+                  </FieldBox>
+                  </VPane>
+                  </VPane>
+                </>
+
+>>>
+
+=== تعديل 24: App.tsx ===
+النص القديم (حرفياً):
+<<<
+          <VPane id="brand" className="space-y-3.5">
+          <CtaBox ar={lang === 'ar'} isDarkMode={isDarkMode} />
+          <PublishExtras
+            ar={lang === 'ar'}
+            isDarkMode={isDarkMode}
+            onToast={showToast}
+            srt={voiceResult?.srtContent || ''}
+            coverSrc={sceneItems[0]?.imageUrl || ''}
+            coverTitle={intro.title.trim() || autoIntroTitle(inputText)}
+          />
+          </VPane>
+
+>>>
+يُستبدل بـ:
+<<<
+          <VPane id="brand" className="space-y-1.5">
+          <VTabBar group="brand" isDarkMode={isDarkMode} tabs={[['cta', lang === 'ar' ? '🔔 الاشتراك' : '🔔 Subscribe'], ['wm', lang === 'ar' ? '💧 العلامة' : '💧 Mark'], ['more', lang === 'ar' ? '🎁 غلاف وSRT' : '🎁 Cover/SRT']]} />
+          <VPane group="brand" id="cta"><CtaBox ar={lang === 'ar'} isDarkMode={isDarkMode} /></VPane>
+          {(() => {
+            const pep = { ar: lang === 'ar', isDarkMode, onToast: showToast, srt: voiceResult?.srtContent || '', coverSrc: sceneItems[0]?.imageUrl || '', coverTitle: intro.title.trim() || autoIntroTitle(inputText) };
+            return (
+              <>
+                <VPane group="brand" id="wm"><PublishExtras {...pep} part="wm" /></VPane>
+                <VPane group="brand" id="more"><PublishExtras {...pep} part="more" /></VPane>
+              </>
+            );
+          })()}
+          </VPane>
+
+>>>
+
+=== استبدال كامل: components/HookBox.tsx ===
+<<<
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { onTextReset } from '../services/textReset';
+import { FieldBox } from './FieldBox';
+import { VTabBar, VPane } from './VTabs';
+import { HookPref, HOOK_SECS, HOOK_PRE, HOOK_ANIMS, HOOK_LOOKS, saveHook, localQuotes } from '../services/hook';
+import { HookImg, listHookImgs, addHookImg, removeHookImg, ensureHookImage } from '../services/hookImage';
+import { getHookVoice } from '../services/hookVoice';
+
+interface Props { ar: boolean; isDarkMode: boolean; text: string; hook: HookPref; onChange: (h: HookPref) => void; sceneImgs?: string[] }
+
+/* هوك الفيديو بأربعة تبويبات صغيرة (قسم واحد ظاهر): ✍️ النص · ⏱ التوقيت (مكان الظهور والمدة والصوت) · 🖼 الصورة · 🎨 الشكل. */
+export const HookBox = ({ ar, isDarkMode, text, hook, onChange, sceneImgs }: Props) => {
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState('');
+  const [srv, setSrv] = useState<{ mode: string; list: string[] } | null>(null);
+  const [recent, setRecent] = useState<HookImg[]>([]);
+  const [showScenes, setShowScenes] = useState(false);
+  const [imgErr, setImgErr] = useState('');
+  const [vBusy, setVBusy] = useState(false);
+  const [vMsg, setVMsg] = useState('');
+  const fileRef = useRef<HTMLInputElement>(null);
+  useEffect(() => onTextReset(() => setSrv(null)), []);
+  useEffect(() => {
+    let on = true;
+    listHookImgs().then((l: HookImg[]) => { if (on) setRecent(l); }).catch(() => {});
+    ensureHookImage(hook.img).catch(() => {});
+    return () => { on = false; };
+  }, [hook.img]);
+  const clean = (text || '').replace(/\[[^\]]*\]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 2800);
+  const commit = (h: HookPref) => { onChange(h); saveHook(h); };
+  const local = useMemo(() => (hook.on && hook.mode === 'quote' ? localQuotes(clean) : []), [hook.on, hook.mode, clean]);
+  const suggest = async () => {
+    if (busy || clean.length < 10) return;
+    setBusy(true); setErr('');
+    try {
+      const r = await fetch('/api/hook-suggest', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text: clean, mode: hook.mode }) });
+      const ct = r.headers.get('content-type') || '';
+      const d = ct.includes('json') ? await r.json().catch(() => null) : null;
+      if (!d || !d.success) setErr(String(d?.error || `HTTP ${r.status}`).slice(0, 120));
+      else setSrv({ mode: hook.mode, list: d.data.hooks as string[] });
+    } catch (e: any) { setErr(String(e?.message || e).slice(0, 100)); }
+    setBusy(false);
+  };
+  const chooseImg = async (src: string | Blob) => {
+    setImgErr('');
+    try { const id = await addHookImg(src); await ensureHookImage(id); commit({ ...hook, img: id }); setShowScenes(false); }
+    catch { setImgErr(ar ? 'تعذّر استخدام هذه الصورة (قد تكون من موقع خارجي)؛ جرّب «من جهازي».' : 'Could not use this image (maybe external); try Device.'); }
+  };
+  const testVoice = async () => {
+    if (vBusy || !hook.title.trim()) return;
+    setVBusy(true); setVMsg('');
+    try {
+      const hv = await getHookVoice(hook.title, hook.eng);
+      const a = new Audio(hv.url); a.playbackRate = hv.rate; a.play().catch(() => {});
+      const who = hv.engine === 'gemini' ? 'Gemini' : (ar ? 'مجاني' : 'free');
+      setVMsg(`✓ ${(hv.dur / hv.rate).toFixed(1)}${ar ? ' ث' : 's'} · ${who} · ${hv.cached ? (ar ? 'من الذاكرة، بلا طلب' : 'cached') : (ar ? 'طلب واحد' : '1 request')}`);
+    } catch (e: any) { setVMsg(String(e?.message || e).slice(0, 140)); }
+    setVBusy(false);
+  };
+  const smart = srv && srv.mode === hook.mode ? srv.list : [];
+  const inp = `w-full min-w-0 min-h-[34px] rounded-lg border px-2 py-1 text-[11px] ${isDarkMode ? 'bg-slate-950 border-slate-700 text-slate-100' : 'bg-white border-slate-300 text-slate-900'}`;
+  const chip = (on: boolean) => `min-h-[34px] rounded-lg border text-[11px] font-bold active:scale-95 ${on ? 'bg-amber-500/25 border-amber-400/70 text-amber-300' : 'bg-zinc-800 border-zinc-700 text-zinc-300'}`;
+  const card = (on: boolean) => `min-h-[50px] rounded-lg border p-1.5 text-start active:scale-95 ${on ? 'bg-amber-500/25 border-amber-400/70 text-amber-200' : 'bg-zinc-800 border-zinc-700 text-zinc-300'}`;
+  const note = 'text-[10px] opacity-60 leading-snug px-1';
+  const pick = (o: string) => (
+    <button key={o} type="button" dir="auto" onClick={() => commit({ ...hook, title: o })}
+      className="w-full text-start min-h-[32px] px-2 py-1 rounded-lg bg-zinc-800 border border-zinc-700 text-zinc-100 text-[11px] leading-snug active:scale-95">{o}</button>
+  );
+  const pre = hook.place === 'pre';
+  const s = ar ? 'ث' : 's';
+  const summary = `${pre ? `${ar ? 'مشهد 0' : 'Scene 0'} · ${hook.pre}${s}${hook.voice ? (ar ? ' · بصوت' : ' · voiced') : ''}` : `${ar ? 'داخل الفيديو' : 'Inside'} · ${hook.sec}${s}`} · ${hook.img ? (ar ? 'بصورة' : 'image') : (ar ? 'بلا صورة' : 'no image')}`;
+  const engNote = hook.eng === 'gemini' ? (ar ? 'طلب Gemini واحد لكل نص جديد من حصتك، ثم يُحفظ.' : '1 Gemini request per new text, then cached.')
+    : hook.eng === 'free' ? (ar ? 'خادم مجاني بلا حصة (طلب لكل نص جديد ثم يُحفظ).' : 'Free server, no quota.')
+    : (ar ? 'بصوت آخر توليد ومحركه (مجاني أو Gemini)، طلب لكل نص جديد ثم يُحفظ.' : 'Same voice & engine as your last audio.');
+  return (
+    <div className="w-full space-y-1.5 p-2 rounded-xl bg-zinc-900 border border-zinc-800" dir={ar ? 'rtl' : 'ltr'}>
+      <button type="button" onClick={() => commit({ ...hook, on: !hook.on })}
+        className={`w-full min-h-[38px] rounded-lg border text-[12px] font-black active:scale-95 ${hook.on ? 'bg-amber-500/25 border-amber-400/70 text-amber-300' : 'bg-zinc-800 border-zinc-700 text-zinc-300'}`}>
+        {hook.on ? (ar ? '🪝 الهوك مفعّل' : '🪝 Hook on') : (ar ? '🪝 الهوك معطّل (اضغط للتفعيل)' : '🪝 Hook off (tap to enable)')}
+      </button>
+      {hook.on && (
+        <>
+          <div className="text-[10px] text-amber-300/90 px-1 text-center">{summary}</div>
+          <VTabBar group="hook" isDarkMode={isDarkMode} tabs={[['t', ar ? '✍️ النص' : '✍️ Text'], ['w', ar ? '⏱ التوقيت' : '⏱ Timing'], ['i', ar ? '🖼 الصورة' : '🖼 Image'], ['s', ar ? '🎨 الشكل' : '🎨 Style']]} />
+
+          <VPane group="hook" id="t" className="space-y-1.5">
+            <FieldBox inline value={hook.title} ar={ar} isDarkMode={isDarkMode} onClear={() => commit({ ...hook, title: '' })}>
+              <input type="text" dir="auto" value={hook.title} maxLength={120}
+                placeholder={ar ? 'اقتباس من النص أو اكتب هوكك' : 'Quote from the text or type your hook'}
+                onChange={(e: React.ChangeEvent<HTMLInputElement>) => commit({ ...hook, title: e.target.value })}
+                className={inp} />
+            </FieldBox>
+            <div className="grid grid-cols-2 gap-1.5">
+              <button type="button" className={chip(hook.mode === 'quote')} onClick={() => commit({ ...hook, mode: 'quote' })}>{ar ? 'اقتباس من نصي' : 'Quote'}</button>
+              <button type="button" className={chip(hook.mode === 'teaser')} onClick={() => commit({ ...hook, mode: 'teaser' })}>{ar ? 'جملة تشويق' : 'Teaser'}</button>
+            </div>
+            {local.length > 0 && (<><div className={note}>{ar ? 'اقتباسات من نصك (بلا طلب):' : 'Quotes (no request):'}</div>{local.map(pick)}</>)}
+            <button type="button" disabled={busy || clean.length < 10} onClick={suggest}
+              className="w-full min-h-[34px] rounded-lg bg-indigo-600 text-white text-[11px] font-black disabled:opacity-40 active:scale-95">
+              {busy ? '⏳' : hook.mode === 'quote' ? (ar ? '✨ اختيار أذكى (طلب مجاني واحد)' : '✨ Smarter pick (1 free request)') : (ar ? '✨ اقترح 3 هوكات بلغة نصك (طلب مجاني)' : '✨ Suggest 3 hooks (1 free request)')}
+            </button>
+            {smart.map(pick)}
+            {err && <div className="text-[10px] text-rose-400 leading-snug">{err}</div>}
+          </VPane>
+
+          <VPane group="hook" id="w" className="space-y-1.5">
+            <div className="grid grid-cols-2 gap-1.5">
+              <button type="button" className={card(!pre)} onClick={() => commit({ ...hook, place: 'in' })}>
+                <div className="text-[11px] font-black">{ar ? '📺 داخل الفيديو' : '📺 Inside video'}</div>
+                <div className="text-[9px] opacity-70 leading-snug">{ar ? 'فوق أول ثوانٍ' : 'Over first seconds'}</div>
+              </button>
+              <button type="button" className={card(pre)} onClick={() => commit({ ...hook, place: 'pre' })}>
+                <div className="text-[11px] font-black">{ar ? '🎬 مشهد 0' : '🎬 Scene 0'}</div>
+                <div className="text-[9px] opacity-70 leading-snug">{ar ? 'قبل الصوت، يزيد المدة' : 'Before audio'}</div>
+              </button>
+            </div>
+            <div className={note}>{ar ? (pre ? 'مدة المشهد (أو أطول إن كان الصوت أطول):' : 'مدة الهوك:') : 'Duration:'}</div>
+            {!pre ? (
+              <div className="grid grid-cols-4 gap-1.5">
+                {HOOK_SECS.map((x: number) => (<button key={x} type="button" className={chip(hook.sec === x)} onClick={() => commit({ ...hook, sec: x })}>{x}{s}</button>))}
+              </div>
+            ) : (
+              <>
+                <div className="grid grid-cols-3 gap-1.5">
+                  {HOOK_PRE.map((x: number) => (<button key={x} type="button" className={chip(hook.pre === x)} onClick={() => commit({ ...hook, pre: x })}>{x}{s}</button>))}
+                </div>
+                <button type="button" className={`w-full ${chip(hook.voice)}`} onClick={() => commit({ ...hook, voice: !hook.voice })}>{hook.voice ? (ar ? '🔊 صوت للهوك: مفعّل' : '🔊 Voice: on') : (ar ? '🔈 صوت للهوك: معطّل' : '🔈 Voice: off')}</button>
+                {hook.voice && (
+                  <>
+                    <div className="grid grid-cols-3 gap-1.5">
+                      <button type="button" className={chip(hook.eng === 'auto')} onClick={() => commit({ ...hook, eng: 'auto' })}>{ar ? '🎙 مثل صوتي' : '🎙 Like mine'}</button>
+                      <button type="button" className={chip(hook.eng === 'free')} onClick={() => commit({ ...hook, eng: 'free' })}>{ar ? '🆓 مجاني' : '🆓 Free'}</button>
+                      <button type="button" className={chip(hook.eng === 'gemini')} onClick={() => commit({ ...hook, eng: 'gemini' })}>✨ Gemini</button>
+                    </div>
+                    <button type="button" disabled={vBusy || !hook.title.trim()} className={`w-full ${chip(false)} disabled:opacity-40`} onClick={testVoice}>{vBusy ? '⏳' : (ar ? '▶ تجربة الصوت' : '▶ Test voice')}</button>
+                    {vMsg && <div className={note}>{vMsg}</div>}
+                    <div className={note}>{engNote}</div>
+                  </>
+                )}
+                <div className={note}>{ar ? 'المعاينة لا تعرض مشهد 0؛ يظهر في التصدير فقط، بلا ترجمة.' : 'Export only, no subtitles.'}</div>
+              </>
+            )}
+            {!pre && (
+              <>
+                <button type="button" onClick={() => commit({ ...hook, cold: !hook.cold })} className={`w-full ${chip(hook.cold)}`}>{hook.cold ? (ar ? '🎬 مقدمة بصوت الاقتباس: مفعّلة' : '🎬 Voice cold-open: on') : (ar ? '🎬 مقدمة بصوت الاقتباس: معطّلة' : '🎬 Voice cold-open: off')}</button>
+                <div className={note}>{ar ? 'في التصدير فقط: يُسمع مقطع جملة الاقتباس من صوتك قبل الفيديو. يلزم صوت مولَّد حديثاً أو SRT. بلا طلبات.' : 'Export only; needs fresh audio or SRT.'}</div>
+              </>
+            )}
+          </VPane>
+
+          <VPane group="hook" id="i" className="space-y-1.5">
+            <div className="grid grid-cols-3 gap-1.5">
+              <button type="button" className={chip(false)} onClick={() => fileRef.current?.click()}>{ar ? '📱 جهازي' : '📱 Device'}</button>
+              <button type="button" disabled={!(sceneImgs && sceneImgs.length)} className={`${chip(showScenes)} disabled:opacity-40`} onClick={() => setShowScenes(!showScenes)}>{ar ? '🎞 مشهد' : '🎞 Scene'}</button>
+              <button type="button" disabled={!hook.img} className={`${chip(false)} disabled:opacity-40`} onClick={() => commit({ ...hook, img: '' })}>{ar ? '🚫 بلا' : '🚫 None'}</button>
+            </div>
+            <input ref={fileRef} type="file" accept="image/*" className="hidden" onChange={(e: React.ChangeEvent<HTMLInputElement>) => { const f = e.target.files?.[0]; e.target.value = ''; if (f) chooseImg(f); }} />
+            {showScenes && sceneImgs && (
+              <div className="flex gap-1.5 overflow-x-auto pb-1" dir="ltr">
+                {sceneImgs.slice(0, 40).map((u: string, i: number) => (
+                  <button key={i} type="button" onClick={() => chooseImg(u)} className="shrink-0 w-12 h-16 rounded-md overflow-hidden border border-zinc-700 active:scale-95"><img src={u} alt="" className="w-full h-full object-cover" /></button>
+                ))}
+              </div>
+            )}
+            {recent.length > 0 && (
+              <>
+                <div className={note}>{ar ? 'صوري الأخيرة (اضغط للاختيار):' : 'Recent (tap to use):'}</div>
+                <div className="flex gap-1.5 overflow-x-auto pb-1" dir="ltr">
+                  {recent.map((r: HookImg) => (
+                    <button key={r.id} type="button" onClick={() => commit({ ...hook, img: r.id })} className={`shrink-0 w-12 h-16 rounded-md overflow-hidden border-2 active:scale-95 ${hook.img === r.id ? 'border-amber-400' : 'border-zinc-700'}`}><img src={r.url} alt="" className="w-full h-full object-cover" /></button>
+                  ))}
+                </div>
+                {hook.img && (
+                  <button type="button" className={`w-full ${chip(false)}`} onClick={async () => { const id = hook.img; try { await removeHookImg(id); setRecent(await listHookImgs()); } catch {} commit({ ...hook, img: '' }); }}>{ar ? '🗑 حذف الصورة المحددة' : '🗑 Remove selected'}</button>
+                )}
+              </>
+            )}
+            {imgErr && <div className="text-[10px] text-rose-400 leading-snug">{imgErr}</div>}
+            <div className={note}>{ar ? 'بلا صورة: يظهر الهوك فوق صورة أول مشهد.' : 'No image: shown over the first scene.'}</div>
+          </VPane>
+
+          <VPane group="hook" id="s" className="space-y-1.5">
+            <div className={note}>{ar ? 'نمط الظهور:' : 'Animation:'}</div>
+            <div className="grid grid-cols-4 gap-1.5">
+              {HOOK_ANIMS.map((a) => (<button key={a.id} type="button" className={chip(hook.anim === a.id)} onClick={() => commit({ ...hook, anim: a.id })}>{a.label}</button>))}
+            </div>
+            <div className={note}>{ar ? 'شكل الخلفية:' : 'Background:'}</div>
+            <div className="grid grid-cols-4 gap-1.5">
+              {HOOK_LOOKS.map((l) => (<button key={l.id} type="button" className={chip(hook.look === l.id)} onClick={() => commit({ ...hook, look: l.id })}>{l.label}</button>))}
+            </div>
+            <div className={note}>{ar ? 'يُترجم الهوك للغات المفعّلة، وعند تفعيله لا تظهر بطاقة المقدمة.' : 'Translated to active languages; replaces the intro card.'}</div>
+          </VPane>
+        </>
+      )}
+    </div>
+  );
+};
+
+>>>
+
+=== استبدال كامل: services/hookVoice.ts ===
+<<<
+/* صوت مشهد 0 للهوك: بصوتك الأخير (hfd_last_tts) وبمحركه، أو مجاني، أو Gemini (طلب واحد لكل نص جديد).
+   يُحفظ محلياً (آخر 6) فلا يتكرر الطلب لنص وصوت ومحرك واحد. لا يستعمل Gemini إلا باختيارك أو إن كان صوتك الأخير Gemini. */
+import { detectLang } from './langDetect';
+const DB = 'HFD_HookVoice';
+const ST = 'v';
+const MAX = 6;
+interface Rec { id: string; blob: Blob; dur: number; eng: string; ts: number }
+export type HookEng = 'auto' | 'free' | 'gemini';
+export interface LastTts { target: string; voice: string; provider: string; gender: 'm' | 'f'; rate: number; gem: string; eng: 'edge' | 'gemini' }
+export interface HookVoiceRes { url: string; dur: number; rate: number; cached: boolean; engine: string }
+
+const open = () => new Promise<IDBDatabase>((res, rej) => {
+  const r = indexedDB.open(DB, 1);
+  r.onupgradeneeded = () => { r.result.createObjectStore(ST, { keyPath: 'id' }); };
+  r.onsuccess = () => res(r.result);
+  r.onerror = () => rej(r.error);
+});
+async function run<T>(mode: IDBTransactionMode, fn: (s: IDBObjectStore) => IDBRequest<T>): Promise<T> {
+  const db = await open();
+  try {
+    return await new Promise<T>((res, rej) => {
+      const r = fn(db.transaction(ST, mode).objectStore(ST));
+      r.onsuccess = () => res(r.result);
+      r.onerror = () => rej(r.error);
+    });
+  } finally { db.close(); }
+}
+const hashOf = (s: string) => { let h = 2166136261; for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619); } return (h >>> 0).toString(36) + s.length.toString(36); };
+
+export const lastTts = (): LastTts | null => {
+  try {
+    const o = JSON.parse(localStorage.getItem('hfd_last_tts') || 'null');
+    if (o && typeof o.target === 'string' && o.target) {
+      return { target: o.target, voice: String(o.voice || ''), provider: String(o.provider || ''), gender: o.gender === 'f' ? 'f' : 'm', rate: Math.max(0.7, Math.min(1.5, Number(o.rate) || 1)), gem: String(o.gem || 'Charon'), eng: o.eng === 'gemini' ? 'gemini' : 'edge' };
+    }
+  } catch {}
+  return null;
+};
+
+export async function getHookVoice(rawText: string, pref: HookEng = 'auto'): Promise<HookVoiceRes> {
+  const text = (rawText || '').replace(/\[[^\]]*\]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 300);
+  if (!text) throw new Error('لا نص للهوك');
+  const t = lastTts();
+  if (!t) throw new Error('ولّد صوتاً للنص مرة واحدة أولاً ليُستعمل صوتك نفسه');
+  const eng: 'edge' | 'gemini' = pref === 'gemini' ? 'gemini' : pref === 'free' ? 'edge' : t.eng;
+  let target = t.target, voice = t.voice, provider = t.provider;
+  if (eng === 'edge') {
+    const want = /^fr/i.test(target) ? 'fr' : /^en/i.test(target) ? 'en' : 'ar';
+    const L = detectLang(text);
+    if (L && L !== want) { target = L === 'ar' ? 'ar_standard' : L; voice = ''; provider = ''; }
+  }
+  const id = hashOf(`${text}|${eng}|${target}|${voice}|${provider}|${t.gender}|${t.gem}`);
+  try {
+    const rec = await run<Rec | undefined>('readonly', (s) => s.get(id));
+    if (rec?.blob) return { url: URL.createObjectURL(rec.blob), dur: rec.dur, rate: eng === 'gemini' ? 1 : t.rate, cached: true, engine: rec.eng };
+  } catch {}
+  const { androidVoiceEngine } = await import('./androidVoiceEngine');
+  const r = await androidVoiceEngine.hookSpeech(text, { engine: eng, gem: t.gem, target, voice: voice || undefined, provider: provider || undefined, gender: t.gender });
+  if (!(r.dur > 0.2)) throw new Error('الصوت الناتج فارغ');
+  try {
+    await run('readwrite', (s) => s.put({ id, blob: r.blob, dur: r.dur, eng: r.engine, ts: Date.now() } as Rec));
+    const all = (await run<Rec[]>('readonly', (s) => s.getAll())) || [];
+    for (const old of all.sort((a, b) => b.ts - a.ts).slice(MAX)) await run('readwrite', (s) => s.delete(old.id));
+  } catch {}
+  return { url: URL.createObjectURL(r.blob), dur: r.dur, rate: eng === 'gemini' ? 1 : t.rate, cached: false, engine: r.engine };
+}
+
+>>>
+
+بعد التطبيق شغّل البناء (build) وأبلغني بسطرين فقط: نجح/فشل + أرقام التعديلات (1–24) التي طبّقتها فعلاً وما تخطيته.

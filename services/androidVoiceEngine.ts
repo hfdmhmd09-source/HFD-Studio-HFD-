@@ -6,9 +6,16 @@ import { loadNature, isNatureId } from "./natureSounds";
 import { localOcrService } from "./localOcrService";
 import { sfxContextEngine } from "./sfxContextEngine";
 import { makeUrl } from "./blobUrls";
-import { getDialectInstruction } from './dialogueLangs';
+import { getDialectInstruction, DIALOGUE_WORDS_PER_SEC } from './dialogueLangs';
 import { generateWithFallback } from './models';
-import { estimateSubs } from './subtitleSync';
+import { stretch } from './dubAssemble';
+import { estimateSubs, framesFromBuffer, registerDryFrames, splitSentences, speechMapper, speechSegments } from './subtitleSync';
+import { peakLimit } from './peakLimiter';
+import { findTailGlitchCut } from './ttsTail';
+import { stripCues } from './cueStrip';
+import { parseSpeakers, setActiveSpeakers, assignGem, assignEdge, assignPitch, kindMap, duoEligible, duoWhos, duoChunks, GEM_VOICES, SpkVoice, SpkQuotes } from './speakers';
+import { turnKey, getTurn, putTurn } from './turnCache';
+import { pitchShift } from './pitchShift';
 
 export interface FullLiteralTranslateOptions {
   text: string;
@@ -69,6 +76,7 @@ export interface VoiceEngineParams {
   edgeProvider?: string;
   transform?: (t: string) => string;
   edgePre?: (t: string, target: string) => Promise<string>;
+  speakers?: { mode: 'off' | 'auto' | 'manual'; voices: Record<string, SpkVoice>; quotes?: SpkQuotes; duo?: boolean };
 }
 
 export interface SegOpts {
@@ -80,7 +88,7 @@ export interface SegOpts {
   provider?: string;
   transform?: (t: string) => string;
   edgePre?: (t: string, target: string) => Promise<string>;
-  state?: { skipGemini: boolean };
+  state?: { skipGemini: boolean; fails?: number };
   onEngine?: (e: 'edge' | 'gemini') => void;
 }
 
@@ -183,7 +191,7 @@ export function audioBufferToWavBlob(buffer: AudioBuffer): Blob {
  * 2) Applies 8ms linear fade-in and 25ms linear fade-out.
  * 3) Removes DC offset by subtracting channel mean.
  */
-function cleanTtsTail(buf: AudioBuffer): AudioBuffer {
+function cleanTtsTail(buf: AudioBuffer, trim: boolean = true): AudioBuffer {
   const numChannels = buf.numberOfChannels;
   const sampleRate = buf.sampleRate;
   const originalLength = buf.length;
@@ -238,7 +246,7 @@ function cleanTtsTail(buf: AudioBuffer): AudioBuffer {
   let cutSampleIndex = originalLength;
   let trimmedMs = 0;
 
-  if (lastNonSilentWindow >= 0) {
+  if (trim && lastNonSilentWindow >= 0) {
     // Examine the last burst (consecutive windows with RMS >= 0.004)
     let burstEndWindow = lastNonSilentWindow;
     let burstStartWindow = burstEndWindow;
@@ -285,12 +293,24 @@ function cleanTtsTail(buf: AudioBuffer): AudioBuffer {
     }
   }
 
+  // فرقعة/ضوضاء أخيرة عالية بعد وقفة (تظهر في Gemini): تُقصّ مع الوقفة قبلها
+  if (trim) {
+    try {
+      const gc = findTailGlitchCut(mainData, sampleRate);
+      if (gc !== null && gc < cutSampleIndex) {
+        trimmedMs = Math.round(((originalLength - gc) / sampleRate) * 1000);
+        cutSampleIndex = gc;
+        console.log(`[TTS tail glitch trimmed ${trimmedMs}ms]`);
+      }
+    } catch { /* ignore */ }
+  }
+
   // Create new AudioBuffer with cut length
   const finalLen = Math.max(1, cutSampleIndex);
   const cleanedBuf = new AudioBuffer({ length: finalLen, numberOfChannels: numChannels, sampleRate });
 
   const fadeInSamples = Math.min(Math.floor(sampleRate * 0.008), finalLen);  // first 8ms
-  const fadeOutSamples = Math.min(Math.floor(sampleRate * 0.025), finalLen); // last 25ms
+  const fadeOutSamples = Math.min(Math.floor(sampleRate * (finalLen < originalLength ? 0.04 : 0.025)), finalLen); // last 25ms (40ms بعد القص)
 
   for (let ch = 0; ch < numChannels; ch++) {
     const src = buf.numberOfChannels > ch ? buf.getChannelData(ch) : buf.getChannelData(0);
@@ -386,11 +406,8 @@ export class AndroidVoiceEngineService {
     let cleaned = rawText;
 
     // 1. Remove all bracket types and their entire contents
-    cleaned = cleaned.replace(/\[[\s\S]*?\]/g, ' ');
-    cleaned = cleaned.replace(/\([\s\S]*?\)/g, ' ');
-    cleaned = cleaned.replace(/\{[\s\S]*?\}/g, ' ');
-    cleaned = cleaned.replace(/\<[\s\S]*?\>/g, ' ');
-    cleaned = cleaned.replace(/«[\s\S]*?»/g, ' ');
+    cleaned = stripCues(cleaned); // [..] {..} <..> و(..) بلا حروف: مصدر واحد مشترك مع الترجمة والتوقيت
+    cleaned = cleaned.replace(/[«(]/g, ' ').replace(/\s*[»)]/g, ''); // ما بين « » و( ) كلام يُقرأ: تُحذف علامتاه فقط
 
     // 2. Remove directive headers, meta prefixes, and entire instruction lines
     const directivePatterns = [
@@ -412,12 +429,17 @@ export class AndroidVoiceEngineService {
     ];
 
     for (const pattern of directivePatterns) {
-      cleaned = cleaned.replace(pattern, ' ');
+      // في بداية السطر فقط، فلا يُحذف كلام عادي يحوي «الصوت:» أو «Style :» وسط الجملة
+      cleaned = cleaned.replace(new RegExp('(^|\\n)[ \\t*_#>-]*(?:' + pattern.source + ')', 'gi'), '$1 ');
     }
 
     // 3. Remove markdown symbols & quotes
-    cleaned = cleaned.replace(/[*#_~`"']/g, ' ');
-    cleaned = cleaned.replace(/\s{2,}/g, ' ').trim();
+    cleaned = cleaned.replace(/[*#_~`"]/g, ' ');
+    // الفاصلة العليا تُحذف فقط حين تكون علامة اقتباس لا داخل كلمة (l'âme، aujourd'hui) فلا تضيع من الترجمة والنطق
+    cleaned = cleaned.replace(/(^|[^\p{L}\p{N}])'+/gu, '$1 ').replace(/'+(?![\p{L}\p{N}])/gu, ' ');
+    // فقرة (سطر فارغ) بلا علامة نهاية تأخذ نقطة: يتوقف الصوت وتنفصل الترجمة؛ وكل فراغ فيه سطر جديد يصير سطراً واحداً (لا يُدمج مع التالي)
+    cleaned = cleaned.replace(/([^\s.!?؟…،؛:,;])[^\S\n]*\n[^\S\n]*\n\s*/g, '$1.\n');
+    cleaned = cleaned.replace(/\s+/g, (m) => (m.includes('\n') ? '\n' : ' ')).trim();
 
     return cleaned;
   }
@@ -491,7 +513,7 @@ export class AndroidVoiceEngineService {
   async generateDialogueFromIdea(
     idea: string,
     dialect: string = 'ar_standard',
-    opts: { engine?: 'auto' | 'gemini'; signal?: AbortSignal } = {}
+    opts: { engine?: 'auto' | 'pollinations' | 'cloudflare' | 'gemini'; signal?: AbortSignal; seconds?: number; refine?: { text: string; mode: 'again' | 'shorter' | 'longer' }; onMeta?: (m: { source: string; ms: number }) => void } = {}
   ): Promise<string> {
 
     let dialectInstruction = 'بالعربية الفصحى البليغة والمشوقة مع تشكيل الكلمات الرئيسية.';
@@ -514,6 +536,17 @@ export class AndroidVoiceEngineService {
     const extraInstruction = getDialectInstruction(dialect);
     if (extraInstruction) dialectInstruction = extraInstruction;
 
+    // الطول المطلوب (ثوانٍ ← كلمات) وإعادة الصياغة (أخرى/أقصر/أطول) على نص سابق
+    const secs = opts.seconds && opts.seconds > 0 ? Math.round(opts.seconds) : 0;
+    const rf = opts.refine && opts.refine.text.trim() ? opts.refine : null;
+    const prev = rf ? rf.text.trim().slice(0, 5000) : '';
+    const lenLine = secs && !(rf && rf.mode !== 'again')
+      ? `\n4. الطول: حوالي ${Math.round(secs * DIALOGUE_WORDS_PER_SEC)} كلمة (نحو ${secs} ثانية من الإلقاء)، لا أقل بكثير ولا أكثر بكثير.` : '';
+    const refineLine = !rf ? ''
+      : rf.mode === 'shorter' ? `\n\nأعد كتابة النص التالي بنفس الفكرة واللغة والأسلوب لكن أقصر بنحو 40% مع الإبقاء على الأهم:\n\"\"\"\n${prev}\n\"\"\"`
+      : rf.mode === 'longer' ? `\n\nأعد كتابة النص التالي بنفس الفكرة واللغة والأسلوب لكن أطول بنحو 50% بتفاصيل وأمثلة إضافية:\n\"\"\"\n${prev}\n\"\"\"`
+      : `\n\nاكتب صياغة جديدة مختلفة تماماً (أفكار وتعابير مختلفة) عن الصياغة التالية مع الالتزام بالمتطلبات:\n\"\"\"\n${prev}\n\"\"\"`;
+
     const prompt = `
 أنت كاتب سيناريو وحوارات ومخرج فويس أوفر محترف في استوديو HFD Studio.
 مهمتك: كتابة نص حواري أو تعليق صوتي تفاعلي متكامل ومبهر مبني على الفكرة التالية:
@@ -524,7 +557,7 @@ export class AndroidVoiceEngineService {
 المتطلبات الصارمة:
 1. الصياغة: ${dialectInstruction}
 2. الإيقاع: مناسب جداً للأداء الصوتي البشري الممتع، ويحتوي على جمل قصيرة، وسكتات تعبيرية (...) ووقفات درامية.
-3. التنسيق: نص مباشر وجاهز فوراً للإلقاء بدون أي مقدمات أو تعليقات خارجية، وبدون أي نصوص أو تعليمات بين أقواس نهائياً.
+3. التنسيق: نص مباشر وجاهز فوراً للإلقاء بدون أي مقدمات أو تعليقات خارجية، وبدون أي نصوص أو تعليمات بين أقواس نهائياً.${lenLine}${refineLine}
 
 أخرج النص المكتوب الصافي فقط:
 `;
@@ -537,20 +570,24 @@ export class AndroidVoiceEngineService {
       const ctl = new AbortController();
       const onAbort = () => ctl.abort();
       signal?.addEventListener('abort', onAbort);
-      const tm = setTimeout(() => ctl.abort(), 125000);
+      const t0 = Date.now();
+      const tm = setTimeout(() => ctl.abort(), 200000);
       try {
         const r = await fetch('/api/dialogue-compose', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ prompt }),
+          body: JSON.stringify({ prompt, server: opts.engine || 'auto' }),
           signal: ctl.signal
         });
         const d = await r.json().catch(() => null);
-        if (d && typeof d.text === 'string' && d.text.trim()) return d.text.trim();
+        if (d && typeof d.text === 'string' && d.text.trim()) {
+          opts.onMeta?.({ source: String(d.source || ''), ms: Number(d.ms) || (Date.now() - t0) });
+          return d.text.trim();
+        }
         throw new Error(d?.error || 'تعذر تأليف الحوار (رد غير صالح من الخادم).');
       } catch (err: any) {
         if (signal?.aborted) throw stopped();
-        if (err?.name === 'AbortError') throw new Error('انتهت المهلة (دقيقتان) دون رد. أعد المحاولة أو جرّب «Gemini».');
+        if (err?.name === 'AbortError') throw new Error('انتهت المهلة (أكثر من 3 دقائق) دون رد. أعد المحاولة أو جرّب «Gemini».');
         throw err instanceof Error ? err : new Error(String(err));
       } finally {
         clearTimeout(tm);
@@ -561,13 +598,22 @@ export class AndroidVoiceEngineService {
     // 2) Gemini فقط (المسار القديم) مع مهلة وإمكانية الإيقاف
     const ai = this.getAIClient();
     let tmo: any;
+    let onSigAbort: () => void = () => {};
+    const t0g = Date.now();
     try {
+      const net = new AbortController(); // يقطع الطلب فعلياً عند المهلة أو الإيقاف (لا يبقى يستهلك الحصة)
+      let rejGuard: (e: any) => void = () => {};
+      onSigAbort = () => { net.abort(); rejGuard(stopped()); };
       const guard = new Promise<never>((_, rej) => {
-        tmo = setTimeout(() => rej(new Error('انتهت المهلة (دقيقتان) دون رد من Gemini.')), 120000);
-        signal?.addEventListener('abort', () => rej(stopped()));
+        rejGuard = rej;
+        tmo = setTimeout(() => { net.abort(); rej(new Error('انتهت المهلة (دقيقتان) دون رد من Gemini.')); }, 120000);
+        signal?.addEventListener('abort', onSigAbort);
       });
-      const response: any = await Promise.race([generateWithFallback(ai, { contents: prompt }), guard]);
-      return response.text?.trim() || idea;
+      const response: any = await Promise.race([generateWithFallback(ai, { contents: prompt, config: { abortSignal: net.signal } }, 2), guard]);
+      const composed = String(response.text || '').trim();
+      if (!composed) throw new Error('رد Gemini فارغ؛ أعد المحاولة.');
+      opts.onMeta?.({ source: 'gemini', ms: Date.now() - t0g });
+      return composed;
     } catch (err: any) {
       console.warn('Dialogue generation error:', err);
       if (signal?.aborted) throw stopped();
@@ -575,6 +621,7 @@ export class AndroidVoiceEngineService {
       throw new Error(m.startsWith('انتهت') ? m : 'تعذر تأليف الحوار عبر Gemini (الحصة أو الاتصال). ' + m.slice(0, 120));
     } finally {
       clearTimeout(tmo);
+      signal?.removeEventListener('abort', onSigAbort);
     }
   }
 
@@ -671,7 +718,7 @@ Consignes strictes :
         const reader = new FileReader();
         reader.onload = () => {
           const text = (reader.result as string || '').trim();
-          resolve(text || 'الملف النصي فارغ.');
+          if (text) resolve(text); else reject(new Error('الملف النصي فارغ.'));
         };
         reader.onerror = () => reject(new Error('فشل قراءة الملف النصي.'));
         reader.readAsText(file, 'UTF-8');
@@ -679,6 +726,7 @@ Consignes strictes :
     }
 
     // PDF files - Parse via Gemini Multimodal document ingestion
+    if ((fileName.endsWith('.pdf') || file.type === 'application/pdf') && file.size > 15 * 1024 * 1024) throw new Error('ملف PDF أكبر من 15MB: قسّمه أو استخدم TXT/DOCX.');
     if (fileName.endsWith('.pdf') || file.type === 'application/pdf') {
       try {
         const base64Data = await new Promise<string>((resolve, reject) => {
@@ -712,7 +760,7 @@ Consignes strictes :
               ]
             }
           ]
-        });
+        }, 2);
 
         const resultText = response.text?.trim();
         if (resultText) return resultText;
@@ -721,15 +769,25 @@ Consignes strictes :
       }
     }
 
-    // Fallback: Read as text
-    return new Promise((resolve) => {
+    if (fileName.endsWith('.pdf') || file.type === 'application/pdf') throw new Error('تعذّرت قراءة ملف PDF الآن (الحصة أو الاتصال). أعد المحاولة لاحقاً أو انسخ النص يدوياً.');
+    if (fileName.endsWith('.docx')) {
+      const { documentParserService } = await import('./documentParserService');
+      const dt = (await documentParserService.parseDocx(file)).trim();
+      if (dt) return dt;
+      throw new Error('لم أجد نصاً داخل ملف DOCX.');
+    }
+    if (fileName.endsWith('.doc')) throw new Error('صيغة DOC القديمة غير مدعومة: احفظ الملف بصيغة DOCX أو TXT.');
+
+    // Fallback: Read as text (نصّية فقط)
+    if (!(file.type.startsWith('text/') || /\.(md|csv|rtf|log|html?)$/i.test(fileName))) throw new Error('صيغة الملف غير مدعومة. استخدم TXT أو PDF أو DOCX.');
+    return new Promise((resolve, reject) => {
       const reader = new FileReader();
       reader.onload = () => {
         const raw = reader.result as string;
-        const clean = raw.replace(/[^\u0600-\u06FF\u0750-\u077Fa-zA-Z0-9.,?!،؛:\s\n-]/g, ' ').replace(/\s+/g, ' ').trim();
-        resolve(clean || 'تم استيراد الملف.');
+        const clean = raw.replace(/[^\p{L}\p{M}\p{N}\p{P}\p{Sc}\s]/gu, ' ').replace(/\s+/g, ' ').trim();
+        if (clean) resolve(clean); else reject(new Error('الملف فارغ.'));
       };
-      reader.onerror = () => resolve('تعذر استخراج النص من هذا الملف.');
+      reader.onerror = () => reject(new Error('تعذر استخراج النص من هذا الملف.'));
       reader.readAsText(file, 'UTF-8');
     });
   }
@@ -874,7 +932,7 @@ Consignes strictes :
       );
     }
 
-    const parallelTranslationPromises = chunks.map(async (chunk, index) => {
+    const translateOne = async (chunk: string, index: number) => {
       const prompt = `ترجم النص التالي ترجمة حرفية كاملة ومهنية ودقيقة دون أي اختصار أو تلخيص أو حذف لأي جملة، وحافظ على كامل البنية الأصلية للفقرات:\n\n"""\n${chunk}\n"""`;
 
       let translatedChunk = '';
@@ -898,7 +956,8 @@ Consignes strictes :
           }
         });
 
-        translatedChunk = response.text?.trim() || chunk;
+        translatedChunk = response.text?.trim() || '';
+        if (!translatedChunk) { translatedChunk = chunk; failedParts++; failReason = failReason || 'Gemini'; }
       } catch (chunkErr) {
         console.warn(`Parallel translation chunk ${index + 1} fallback notice:`, chunkErr);
         // Fallback: retry with direct prompt
@@ -906,9 +965,12 @@ Consignes strictes :
           const fallbackResp = await generateWithFallback(ai, {
             contents: `ترجم النص التالي ترجمة حرفية كاملة ومهنية ودقيقة دون أي اختصار أو تلخيص أو حذف لأي جملة، وحافظ على كامل البنية الأصلية للفقرات إلى ${targetDesc}:\n\n${chunk}`
           });
-          translatedChunk = fallbackResp.text?.trim() || chunk;
+          translatedChunk = fallbackResp.text?.trim() || '';
+          if (!translatedChunk) { translatedChunk = chunk; failedParts++; failReason = failReason || 'Gemini'; }
         } catch {
           translatedChunk = chunk;
+          failedParts++;
+          failReason = failReason || 'Gemini';
         }
       }
 
@@ -917,27 +979,6 @@ Consignes strictes :
       translatedChunks[index] = translatedChunk;
       completedCount++;
 
-      // 3) Immediate LocalStorage Caching (حفظ الذاكرة المؤقتة التلقائي):
-      // Save every completed chunk immediately to LocalStorage to secure data from being lost if backgrounded
-      try {
-        if (typeof localStorage !== 'undefined') {
-          const cachePayload = {
-            targetLanguage,
-            totalChunks: chunks.length,
-            completedCount,
-            lastCompletedIndex: index,
-            completedAt: Date.now(),
-            chunks: translatedChunks.map((text, i) => ({
-              index: i,
-              isCompleted: typeof text === 'string' && text.length > 0,
-              text: text || ''
-            }))
-          };
-          localStorage.setItem('hfd_literal_translation_cache', JSON.stringify(cachePayload));
-        }
-      } catch (storageErr) {
-        console.warn('LocalStorage chunk cache error:', storageErr);
-      }
 
       onProgress?.(
         `اكتملت ترجمة الجزء ${index + 1} (${completedCount} من ${chunks.length} منجز بالتوازي)...`,
@@ -946,26 +987,18 @@ Consignes strictes :
       );
 
       return { index, translatedChunk };
-    });
+    };
 
-    // Await all parallel tasks concurrently
-    await Promise.all(parallelTranslationPromises);
+    // عمّال محدودون (3) على مؤشر مشترك بدل إطلاق كل الأجزاء معاً (يمنع اندفاع 429 وسقوط الأجزاء)
+    let nextChunk = 0;
+    const worker = async () => { while (nextChunk < chunks.length) { const i = nextChunk++; await translateOne(chunks[i], i); } };
+    await Promise.all(Array.from({ length: Math.min(3, chunks.length) }, worker));
 
     // 2) Dynamic Sequential Ordering: Combine chunks in exact original numerical sequence
     const finalTranslatedText = translatedChunks.join('\n\n').trim();
 
-    // Final LocalStorage sync for the complete translated text
-    try {
-      if (typeof localStorage !== 'undefined') {
-        localStorage.setItem('hfd_literal_translation_last_completed', JSON.stringify({
-          targetLanguage,
-          translatedText: finalTranslatedText,
-          savedAt: Date.now()
-        }));
-      }
-    } catch {
-      // Ignore storage quota edge cases
-    }
+    // تنظيف مفاتيح قديمة كانت تُكتب بلا قراءة (نص مترجم كامل في المتصفح)
+    try { localStorage.removeItem('hfd_literal_translation_cache'); localStorage.removeItem('hfd_literal_translation_last_completed'); } catch { /* ignore */ }
 
     const originalCharCount = cleanText.length;
     const translatedCharCount = finalTranslatedText.length;
@@ -1061,7 +1094,7 @@ ${text}
    */
   detectDialect(text: string): 'ar_standard' | 'ar_morocco' | 'ar_egypt' | 'ar_saudi' | 'fr' | 'en' {
     if (!text) return 'ar_standard';
-    if (/[a-zA-Zà-ÿÀ-Ÿ]/.test(text.slice(0, 80)) && !/[\u0600-\u06FF]/.test(text)) {
+    if (/[a-zA-Zà-ÿÀ-Ÿ]/.test(text.slice(0, 80)) && (text.match(/[a-zA-Zà-ÿÀ-Ÿ]/g) || []).length > (text.match(/[\u0600-\u06FF]/g) || []).length) {
       const head = text.slice(0, 300);
       const en = (head.match(/\b(the|and|is|are|of|to|in|that|for|with|you|this|it|on|be)\b/gi) || []).length;
       const fr = (head.match(/\b(le|la|les|des|est|une|un|et|que|pour|dans|avec|vous|nous|du|au|ce)\b/gi) || []).length;
@@ -1102,10 +1135,7 @@ ${text}
    * 7. Generate SRT Synchronized Subtitles
    */
   private generateSrt(text: string, durationSeconds: number): string {
-    const sentences = text
-      .split(/[.،؛!؟\n]+/)
-      .map(s => s.trim())
-      .filter(s => s.length > 0);
+    const sentences = splitSentences(text); // مصدر واحد لتقسيم الجمل (المعاينة والتصدير وSRT)
 
     if (sentences.length === 0) {
       return `1\n00:00:00,000 --> 00:00:04,000\n${text}\n`;
@@ -1197,6 +1227,7 @@ ${text}
           const bytes = decodeBase64ToArrayBuffer(base64Audio);
           const gb = await decodeRawPcmToAudioBuffer(bytes, ctx, 24000, 1);
           opts?.onEngine?.('gemini');
+          if (opts?.state) opts.state.fails = 0;
           return gb;
         } finally {
           ctx.close().catch(() => {});
@@ -1214,12 +1245,46 @@ ${text}
       const b = await this.edgeSegment(pureSpokenText, opts);
       opts?.onEngine?.('edge');
       const gm = String(geminiErr?.message || '') + (geminiErr?.exhausted ? ' exhausted' : '');
-      if (opts?.state && /429|quota|exhausted|نفدت|RESOURCE/i.test(gm)) opts.state.skipGemini = true;
+      // حصة نفدت: نتوقف عن Gemini فوراً. أي فشل آخر: بعد فشلين متتاليين نكمل بالمجاني فلا يضيع طلب لكل مقطع
+      if (opts?.state) {
+        if (/429|quota|exhausted|نفدت|RESOURCE/i.test(gm)) opts.state.skipGemini = true;
+        else { opts.state.fails = (opts.state.fails || 0) + 1; if (opts.state.fails >= 2) opts.state.skipGemini = true; }
+      }
       return b;
     } catch (edgeErr: any) {
       if (edgeErr?.name === 'AbortError') throw edgeErr;
       throw new Error(`Gemini: ${String(geminiErr?.message || 'لا صوت').slice(0, 120)} | Edge: ${String(edgeErr?.message || edgeErr).slice(0, 120)}`);
     }
+  }
+
+  /** وضع الصوتين: متكلمان في نص واحد وطلب واحد (generateContent متعدد المتكلمين) */
+  private async duoSegment(text: string, labels: string[], voices: string[]): Promise<AudioBuffer> {
+    const ai = this.getAIClient();
+    const response = await ai.models.generateContent({
+      model: 'gemini-3.8-flash-lite-tts',
+      contents: [{ parts: [{ text }] }],
+      config: {
+        responseModalities: [Modality.AUDIO],
+        speechConfig: { multiSpeakerVoiceConfig: { speakerVoiceConfigs: labels.map((l, i) => ({ speaker: l, voiceConfig: { prebuiltVoiceConfig: { voiceName: voices[i] } } })) } }
+      }
+    });
+    const b64 = response.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
+    if (!b64) throw new Error('Gemini لم يُرجع صوتاً');
+    const AudioCtxClass = (window as any).AudioContext || (window as any).webkitAudioContext;
+    const ctx = new AudioCtxClass({ sampleRate: 24000 });
+    try { return await decodeRawPcmToAudioBuffer(decodeBase64ToArrayBuffer(b64), ctx, 24000, 1); } finally { ctx.close().catch(() => {}); }
+  }
+
+  /** صوت قصير للهوك: مجاني (edge) أو Gemini (طلب واحد)؛ يُرجع WAV ومدته */
+  async hookSpeech(text: string, o: { engine: 'edge' | 'gemini'; gem: string; target: string; voice?: string; provider?: string; gender: 'm' | 'f' }): Promise<{ blob: Blob; dur: number; engine: string }> {
+    let used = '';
+    const buf = await this.generateSingleSegmentAudio(text, o.gem || 'Charon', 1, {
+      engine: o.engine, target: o.target, voice: o.voice, provider: o.provider, gender: o.gender,
+      onEngine: (e) => { used = e; }
+    });
+    const eng = used || o.engine;
+    const out = cleanTtsTail(buf, eng === 'gemini'); // نفس قص خرخشة النهاية المستعمل في الصوت الرئيسي
+    return { blob: audioBufferToWavBlob(out), dur: out.duration, engine: eng };
   }
 
   /** صوت Edge المجاني لمقطع: طلب لكل ≤3400 حرف، ثم دمج */
@@ -1264,7 +1329,12 @@ ${text}
     const { text, dialect, speed, enthusiasm, voiceDepth, bgMusicEnabled, bgMusic } = params;
     
     // 1. FILTER & SANITIZE: Strip all [...] and (...) commands before sending to TTS!
-    const cleanSpokenText = this.sanitizeTextForSpeech(text);
+    // حوار متعدد المتكلمين (اختياري): «كما هو» لا يمسّ شيئاً
+    const dlg = params.speakers ? parseSpeakers(text, params.speakers.mode, params.speakers.quotes) : null;
+    const dlgOn = dlg && dlg.active ? dlg : null;
+    if (params.speakers) setActiveSpeakers(dlgOn ? dlgOn.strip : []);
+    const cleanSpokenText = this.sanitizeTextForSpeech(dlgOn ? dlgOn.plain : text);
+    if (!cleanSpokenText) throw new Error('لا يوجد نص منطوق: النص كله أوامر داخل [ ] أو { } أو < >.');
     const activeDialect = dialect === 'ai_auto' ? this.detectDialect(cleanSpokenText) : dialect;
     const isFrench = activeDialect === 'fr'; // مصدر واحد للقرار (كان يختلف عن detectDialect)
 
@@ -1309,37 +1379,165 @@ ${text}
     const segmentBuffers: AudioBuffer[] = [];
     const FEMALE_VOICES = ['Kore', 'Aoede', 'Leda', 'Zephyr', 'Callirrhoe', 'Autonoe', 'Despina', 'Erinome', 'Laomedeia', 'Achernar', 'Gacrux', 'Pulcherrima', 'Vindemiatrix', 'Sulafat'];
     const edgeGender: 'm' | 'f' = FEMALE_VOICES.includes(chosenVoice) ? 'f' : 'm';
-    const engineState = { skipGemini: false };
+    try { localStorage.setItem('hfd_last_tts', JSON.stringify({ target: params.edgeTarget || activeDialect, voice: params.edgeVoice || '', provider: params.edgeProvider || '', gender: edgeGender, rate: speed })); } catch {}
+    const engineState: { skipGemini: boolean; fails: number } = { skipGemini: false, fails: 0 };
     const usedEngines = new Set<'edge' | 'gemini'>();
 
-    for (let i = 0; i < chunks.length; i++) {
-      const stepText = chunks.length > 1
-        ? `توليد الصوت البشري الصافي (المقطع ${i + 1} من ${chunks.length})...`
+    // مهام التوليد: مقطع لكل ≤4500 حرف بالصوت الأساسي (كما كان)، أو مقطع لكل متكلم في وضع الحوار
+    type Job = { text: string; gem: string; voice?: string; gender: 'm' | 'f'; who: string; pitch: number };
+    let spkGem: Record<string, string> = {};
+    let jobs: Job[] = chunks.map((c) => ({ text: c, gem: chosenVoice, voice: params.edgeVoice, gender: edgeGender, who: '', pitch: 0 }));
+    if (dlgOn) {
+      let evs: { id: string; label: string }[] = [];
+      if (params.engine !== 'gemini') {
+        try {
+          const r = await fetch('/api/tts-edge-voices?target=' + encodeURIComponent(params.edgeTarget || activeDialect), { signal: params.signal });
+          const j = await r.json();
+          if (Array.isArray(j)) evs = j;
+        } catch (e: any) { if (e?.name === 'AbortError') throw e; }
+      }
+      const saved = params.speakers?.voices || {};
+      const useMain = dlgOn.names.length > 0 && !dlgOn.turns.some((t) => !t.who);
+      const all = [...dlgOn.names, ...dlgOn.virt];
+      const { forced, kid } = kindMap(all, saved); // رجل/امرأة/طفل: اختيارك ثم تخمين الاسم
+      const gm = assignGem(all, chosenVoice, saved, useMain, forced);
+      spkGem = gm;
+      const ed = assignEdge(all, evs, params.edgeVoice, edgeGender, saved, useMain, forced);
+      const gOf: Record<string, 'm' | 'f'> = {};
+      all.forEach((n) => { gOf[n] = params.engine === 'edge' ? (ed[n]?.gender || 'm') : (GEM_VOICES.find((v) => v.id === gm[n])?.f ? 'f' : 'm'); });
+      const pt = assignPitch(all, gOf, saved, useMain && gm[all[0]] === chosenVoice, kid); // فرق طبقة بين المتكلمين يقوّي التمييز في كل المحركات
+      jobs = [];
+      for (const t of dlgOn.turns) {
+        const sp = this.sanitizeTextForSpeech(t.text);
+        if (!sp) continue;
+        for (const c of this.splitTextIntoSmartChunks(sp, 4500)) {
+          jobs.push(t.who
+            ? { text: c, gem: gm[t.who], voice: ed[t.who]?.voice, gender: ed[t.who]?.gender || edgeGender, who: t.who, pitch: pt[t.who] || 0 }
+            : { text: c, gem: chosenVoice, voice: params.edgeVoice, gender: edgeGender, who: '', pitch: 0 });
+        }
+      }
+      if (!jobs.length) throw new Error('لا يوجد نص منطوق.');
+    }
+    // حوار Gemini المجاني: حدّ الطلبات في الدقيقة (مثلاً 3): ننتظر المدة التي يحددها الخادم ثم نكمل بدل الفشل، ونوزّع الطلبات على الدقيقة
+    let gapMs = 0, lastAt = 0;
+    const wait = (ms: number) => new Promise<void>((res, rej) => {
+      const t = setTimeout(res, ms);
+      params.signal?.addEventListener('abort', () => { clearTimeout(t); rej(new DOMException('Aborted', 'AbortError')); }, { once: true });
+    });
+    const waitSecs = (m: string): number => {
+      if (/PerDay|per day|daily|limit:\s*0(?![\d.])|نحو\s*\d+\s*س/i.test(m)) return 0; // حصة يومية: لا ينفع الانتظار
+      const r = m.match(/retry(?:Delay)?["']?\s*[:=]?\s*["']?(\d+(?:\.\d+)?)\s*s/i) || m.match(/retry in (\d+(?:\.\d+)?)\s*s/i);
+      if (r) return Math.min(Math.ceil(parseFloat(r[1])) + 3, 120);
+      const b = m.match(/نحو\s*(\d+)\s*د/);
+      if (b) return Math.min(parseInt(b[1], 10) * 60, 120);
+      return /429|quota|RESOURCE_EXHAUSTED|exhausted/i.test(m) ? 45 : 0;
+    };
+    const dlgRun = async (call: () => Promise<AudioBuffer>, i: number, n: number): Promise<AudioBuffer> => {
+      for (let att = 0; ; att++) {
+        const pace = (params.engine || 'auto') !== 'edge' && !engineState.skipGemini ? lastAt + gapMs - Date.now() : 0;
+        if (pace > 0) { onProgressStep?.(`حدّ طلبات Gemini: ننتظر ${Math.ceil(pace / 1000)} ث قبل المقطع ${i + 1} من ${n}...`, 2); await wait(pace); }
+        lastAt = Date.now();
+        try { return await call(); }
+        catch (e: any) {
+          const m = String(e?.message || e);
+          const q = m.match(/quotaValue["']?\s*:\s*["']?(\d+)/);
+          if (q && +q[1] > 0) gapMs = Math.ceil(60000 / +q[1]) + 1500;
+          const w = e?.name === 'AbortError' ? 0 : waitSecs(m);
+          if (!w || att >= 3) throw e;
+          onProgressStep?.(`حدّ طلبات Gemini في الدقيقة: ننتظر ${w} ث ثم نتابع (المقطع ${i + 1} من ${n})...`, 2);
+          await wait(w * 1000);
+        }
+      }
+    };
+    // وضع الصوتين (اختياري): متكلمان بطلب Gemini واحد؛ أي فشل غير الحصة يعود تلقائياً للطريقة العادية
+    let duoBufs: AudioBuffer[] | null = null;
+    if (dlgOn && params.speakers?.duo && (params.engine || 'auto') !== 'edge' && !engineState.skipGemini && duoEligible(dlgOn)) {
+      const dw = duoWhos(dlgOn);
+      const dvo = dw.map((w) => (w ? spkGem[w] : chosenVoice) || chosenVoice);
+      const dch = dvo[0] !== dvo[1] ? duoChunks(dlgOn.turns, dw, (s) => this.sanitizeTextForSpeech(s), (s, n) => this.splitTextIntoSmartChunks(s, n)) : [];
+      if (dch.length) {
+        try {
+          duoBufs = [];
+          for (let i = 0; i < dch.length; i++) {
+            if (params.signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+            onProgressStep?.(`توليد الصوتين في طلب واحد (${i + 1} من ${dch.length})...`, 2);
+            const b = await dlgRun(() => this.duoSegment(dch[i], dw.map((_, k) => 'S' + (k + 1)), dvo), i, dch.length);
+            duoBufs.push(cleanTtsTail(b, true));
+          }
+          usedEngines.add('gemini');
+        } catch (e: any) {
+          if (e?.name === 'AbortError' || /429|quota|RESOURCE_EXHAUSTED|exhausted/i.test(String(e?.message || e))) throw e;
+          console.warn('Gemini duo failed, falling back:', e);
+          duoBufs = null;
+          onProgressStep?.('وضع الصوتين غير متاح الآن، ننتقل للطريقة العادية (طلب لكل متكلم)...', 2);
+        }
+        if (duoBufs) duoBufs.forEach((b) => segmentBuffers.push(b));
+      }
+    }
+    let prevWho: string | null = null;
+    for (let i = 0; !duoBufs && i < jobs.length; i++) {
+      const jb = jobs[i];
+      const stepText = jobs.length > 1
+        ? `توليد الصوت البشري الصافي (المقطع ${i + 1} من ${jobs.length}${jb.who ? ' — ' + jb.who : ''})...`
         : 'توليد الصوت البشري الصافي عبر الذكاء الاصطناعي...';
       onProgressStep?.(stepText, 2);
 
       if (params.signal?.aborted) throw new DOMException('Aborted', 'AbortError');
-      const rawSegBuf = await this.generateSingleSegmentAudio(chunks[i], chosenVoice, speed, {
+      let segEng = '' as string;
+      const segCall = () => this.generateSingleSegmentAudio(jb.text, jb.gem, speed, {
         engine: params.engine || 'auto',
         signal: params.signal,
         target: params.edgeTarget || activeDialect,
-        voice: params.edgeVoice,
+        voice: jb.voice,
         provider: params.edgeProvider,
         transform: params.transform,
         edgePre: params.edgePre,
-        gender: edgeGender,
+        gender: jb.gender,
         state: engineState,
-        onEngine: (e) => { usedEngines.add(e); }
+        onEngine: (e) => { usedEngines.add(e); segEng = e; }
       });
-      const cleanedSegBuf = cleanTtsTail(rawSegBuf);
+      let rawSegBuf: AudioBuffer | null = null;
+      let ckey = '';
+      if ((params.engine || 'auto') !== 'edge' && !engineState.skipGemini) { // ذاكرة المقاطع (حوار وعادي): نفس النص والصوت لا يُطلب مرتين
+        try {
+          let sent = this.sanitizeTextForSpeech(jb.text);
+          if (params.transform) sent = params.transform(sent);
+          ckey = turnKey(['g2', jb.gem, sent]); // طلب Gemini لا يتأثر بالسرعة (تُطبّق بعده)، فلا تُبطل تغييرُها الذاكرة
+          const hit = await getTurn(ckey);
+          if (hit) {
+            rawSegBuf = new AudioBuffer({ length: hit.pcm.length, numberOfChannels: 1, sampleRate: hit.sr });
+            rawSegBuf.copyToChannel(hit.pcm as Float32Array<ArrayBuffer>, 0);
+            segEng = 'gemini'; usedEngines.add('gemini');
+            onProgressStep?.(`المقطع ${i + 1} من ${jobs.length} جاهز من الذاكرة (بلا طلب)...`, 2);
+          }
+        } catch { rawSegBuf = null; }
+      }
+      if (!rawSegBuf) {
+        rawSegBuf = dlgOn ? await dlgRun(segCall, i, jobs.length) : await segCall();
+        if (ckey && segEng === 'gemini') void putTurn(ckey, rawSegBuf.getChannelData(0).slice(), rawSegBuf.sampleRate);
+      }
+      let cleanedSegBuf = cleanTtsTail(rawSegBuf, segEng === 'gemini'); // قص النقرات خاص بـGemini
+      if (jb.pitch) {
+        try { // طبقة المتكلم (قناة واحدة؛ أي فشل يُبقي الصوت كما هو)
+          const ps = pitchShift(cleanedSegBuf.getChannelData(0), jb.pitch);
+          if (ps !== cleanedSegBuf.getChannelData(0)) {
+            const nb = new AudioBuffer({ length: ps.length, numberOfChannels: 1, sampleRate: cleanedSegBuf.sampleRate });
+            nb.copyToChannel(ps as Float32Array<ArrayBuffer>, 0);
+            cleanedSegBuf = nb;
+          }
+        } catch { /* ignore */ }
+      }
+      if (dlgOn && prevWho !== null && jb.who !== prevWho) segmentBuffers.push(new AudioBuffer({ length: Math.round(24000 * 0.3), numberOfChannels: 1, sampleRate: 24000 })); // وقفة بين المتكلمين
+      prevWho = jb.who;
       segmentBuffers.push(cleanedSegBuf);
     }
 
     // Seamlessly concatenate all chunks
-    if (chunks.length > 1) {
+    if (jobs.length > 1) {
       onProgressStep?.('دمج الأجزاء الصوتية في مسار نهائي موحد...', 2);
     }
-    const rawVoiceBuffer = concatenateAudioBuffers(segmentBuffers, 24000);
+    let rawVoiceBuffer = concatenateAudioBuffers(segmentBuffers, 24000);
+    try { const lt = JSON.parse(localStorage.getItem('hfd_last_tts') || '{}'); lt.eng = usedEngines.has('gemini') ? 'gemini' : 'edge'; lt.gem = chosenVoice; localStorage.setItem('hfd_last_tts', JSON.stringify(lt)); } catch {}
 
     // STEP 3: Apply DSP (Speed Resampling, Bass EQ, Mastering & Optional Effects Suite)
     onProgressStep?.('هندسة الترددات والماسترينغ الصوتي...', 3);
@@ -1358,8 +1556,22 @@ ${text}
       pitchMultiplier = 1.22; // +3.5 semitones animated punchy frequency scale
     }
 
-    const voicePlaybackRate = Math.max(0.5, Math.min(2.2, speed * pitchMultiplier)); // معدل واحد للمدة والتشغيل والمؤثرات
+    // السرعة بتمديد زمني يحفظ النبرة (WSOLA) بدل تسريع التشغيل الذي يرفع الطبقة؛ playbackRate للشخصيات (طفل/كرتون) فقط
+    let speedByStretch = false;
+    const spd = Math.max(0.5, Math.min(2, speed));
+    if (Math.abs(spd - 1) >= 0.02) {
+      try {
+        const chs: Float32Array[] = [];
+        for (let c = 0; c < rawVoiceBuffer.numberOfChannels; c++) chs.push(stretch(rawVoiceBuffer.getChannelData(c), spd));
+        const nb = new AudioBuffer({ length: chs[0].length, numberOfChannels: chs.length, sampleRate: rawVoiceBuffer.sampleRate });
+        chs.forEach((d, c) => nb.copyToChannel(d as any, c));
+        rawVoiceBuffer = nb; speedByStretch = true;
+      } catch { /* يعود للمسار القديم (تسريع التشغيل) */ }
+    }
+    const voicePlaybackRate = Math.max(0.5, Math.min(2.2, (speedByStretch ? 1 : speed) * pitchMultiplier)); // معدل واحد للمدة والتشغيل والمؤثرات
     const voiceDuration = rawVoiceBuffer.duration / voicePlaybackRate;
+    let dryFr: { rms: Float32Array; hop: number } | null = null;
+    try { const f0 = framesFromBuffer(rawVoiceBuffer); dryFr = { rms: f0.rms, hop: f0.hop / voicePlaybackRate }; } catch { /* يرجع التحليل من الدمج */ }
     const finalDuration = voiceDuration + (activeBgMusic !== 'none' ? 1.2 : 0.4);
     const sampleRate = rawVoiceBuffer.sampleRate;
     const finalSamples = Math.floor(sampleRate * finalDuration);
@@ -1462,9 +1674,11 @@ ${text}
         const revBuffer = offlineCtx.createBuffer(2, revLen, sampleRate);
         for (let ch = 0; ch < 2; ch++) {
           const revData = revBuffer.getChannelData(ch);
+          let sd = (0x9e3779b9 + ch * 7919) >>> 0; // بذرة ثابتة: الصدى نفسه في كل توليد
           for (let i = 0; i < revLen; i++) {
             const t = i / sampleRate;
-            revData[i] = (Math.random() * 2 - 1) * Math.exp(-t * decay);
+            sd = (Math.imul(sd, 1664525) + 1013904223) >>> 0;
+            revData[i] = ((sd / 4294967296) * 2 - 1) * Math.exp(-t * decay);
           }
         }
         const convolver = offlineCtx.createConvolver();
@@ -1507,7 +1721,11 @@ ${text}
         const windowSize = Math.floor(sampleRate * 0.05);
         const totalWindows = Math.max(10, Math.ceil(finalDuration / 0.05));
         const gainCurve = new Float32Array(totalWindows);
-        const speechThreshold = 0.012;
+        const speechThreshold = 0.012; // احتياط إن تعذّر تحليل الإطارات
+        let duckSegs: { s: number; e: number }[] = [];
+        try { if (dryFr) duckSegs = speechSegments(dryFr.rms, dryFr.hop); } catch { duckSegs = []; }
+        let segPtr = 0;
+        const speakingAt = (t0: number, t1: number): boolean => { while (segPtr < duckSegs.length && duckSegs[segPtr].e < t0) segPtr++; return segPtr < duckSegs.length && duckSegs[segPtr].s < t1; };
         let smoothedGain = 0.50; // smooth intro
 
         for (let w = 0; w < totalWindows; w++) {
@@ -1529,7 +1747,7 @@ ${text}
 
           let targetGain = 0.70;
           if (currentTime <= voiceDuration) {
-            if (rms > speechThreshold) {
+            if (duckSegs.length ? speakingAt(currentTime, currentTime + 0.05) : rms > speechThreshold) {
               // 85% Ducking: music at 15% (0.15) level during speech (الطبيعة كخلفية: خفض لطيف 0.45)
               targetGain = isNatureId(activeBgMusic) ? 0.45 : 0.15;
             } else {
@@ -1571,7 +1789,7 @@ ${text}
           const ng = offlineCtx.createGain();
           ng.gain.value = nat.vol;
           ns.connect(ng);
-          ns.connect(masterOutGain);
+          ng.connect(masterOutGain);
           ns.start(0);
         } catch (err) {
           console.warn('Nature layer fallback:', err);
@@ -1603,6 +1821,7 @@ ${text}
           voiceDuration
         );
 
+        const mapT = speechMapper(dryFr, voiceDuration);
         for (const cue of detectedCues) {
           if (params.disabledSfxMoods && params.disabledSfxMoods.includes(cue.moodCategory)) {
             continue;
@@ -1622,7 +1841,7 @@ ${text}
           const finalAppliedVol = Math.min(0.9, targetVol * (params.sfxVolumeScale ?? 1));
           sfxGain.gain.value = finalAppliedVol;
 
-          const cueTime = cue.timeOffsetSeconds ?? (cue.timeOffsetRatio * voiceDuration);
+          const cueTime = cue.realTime && cue.timeOffsetSeconds != null ? cue.timeOffsetSeconds : mapT(cue.timeOffsetSeconds ?? (cue.timeOffsetRatio * voiceDuration));
           const maxSfxStart = Math.max(0.05, finalDuration - 2.6);
           const startTime = Math.max(0.05, Math.min(maxSfxStart, cueTime));
 
@@ -1652,23 +1871,10 @@ ${text}
     // Render Master Audio (Voice + Music Ducking + Merged SFX Layers)
     onProgressStep?.('تصيير ودمج جميع الطبقات الصوتية والمؤثرات في ملف Master موحد...', 5);
     const masteredBuffer = await offlineCtx.startRendering();
-    // سقف الذروة -1 dBFS: خفض بسيط ومنتظم إن تجاوزتها الذروة (يمنع القطع والتشويه)؛ لا يغيّر شيئاً إن كانت أقل
-    {
-      let pk = 0;
-      for (let c = 0; c < masteredBuffer.numberOfChannels; c++) {
-        const d = masteredBuffer.getChannelData(c);
-        for (let i = 0; i < d.length; i++) { const a = d[i] < 0 ? -d[i] : d[i]; if (a > pk) pk = a; }
-      }
-      if (pk > 0.891) {
-        const g = 0.891 / pk;
-        for (let c = 0; c < masteredBuffer.numberOfChannels; c++) {
-          const d = masteredBuffer.getChannelData(c);
-          for (let i = 0; i < d.length; i++) d[i] *= g;
-        }
-      }
-    }
+    peakLimit(masteredBuffer, 0.891); // سقف الذروة -1 dBFS موضعياً (لا خفض للملف كله)
     const wavBlob = audioBufferToWavBlob(masteredBuffer);
     const audioBlobUrl = makeUrl(wavBlob);
+    if (dryFr) registerDryFrames(audioBlobUrl, dryFr);
 
     // Confirmation console log
     if (mergedSfxLog.length > 0) {

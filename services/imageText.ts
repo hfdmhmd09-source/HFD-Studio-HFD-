@@ -9,10 +9,12 @@ export const IMG_TEXT_COLORS = ['#ffffff', '#fde68a', '#fca5a5', '#86efac', '#93
 export const IMG_TEXT_Y: Record<ImgTextPos, number> = { top: 0.17, mid: 0.45, bottom: 0.58 };
 const SIZE_K: Record<ImgTextSize, number> = { S: 0.04, M: 0.056, L: 0.076 };
 
+import { canvasApos, canvasDir } from './canvasText';
 export function drawImageText(ctx: CanvasRenderingContext2D, width: number, height: number, ov?: ImageText | null): void {
-  const text = (ov?.text || '').trim();
+  const text = canvasApos((ov?.text || '').trim());
   if (!ov || !text) return;
   ctx.save();
+  ctx.direction = canvasDir(text);
   let fontPx = Math.round(width * SIZE_K[ov.size] || width * SIZE_K.M);
   const minPx = Math.round(width * 0.03);
   const maxW = width * 0.84;

@@ -2,6 +2,7 @@
 import { Modality } from '@google/genai';
 import { createProxyAI } from './geminiProxy';
 import { timeoutSignal } from './safeSignal';
+import { findTailGlitchCut } from './ttsTail';
 
 export type DubSeg = { start: number; end: number; tr: string };
 export type Cache = ({ key: string; pcm: Int16Array } | null)[];
@@ -103,20 +104,18 @@ async function ttsGemini(text: string, o: Opts): Promise<Float32Array | null> {
   const ai: any = createProxyAI();
   const models = ['gemini-3.8-flash-lite-tts', 'gemini-3.8-flash-tts'];
   let mi = 0;
-  for (let a = 0; a < 3 && !o.ctl.stop; a++) {
+  for (let a = 0; a < 2 && !o.ctl.stop; a++) {
     try {
-      const r: any = await Promise.race([
-        ai.models.generateContent({
-          model: models[mi], contents: [{ parts: [{ text }] }],
-          config: { responseModalities: [Modality.AUDIO], speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: o.voice } } } }
-        }),
-        new Promise((_, rej) => setTimeout(() => rej(new Error('انتهت المهلة')), 60000))
-      ]);
+      const r: any = await ai.models.generateContent({
+        model: models[mi], contents: [{ parts: [{ text }] }],
+        config: { responseModalities: [Modality.AUDIO], speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: o.voice } } }, abortSignal: timeoutSignal(60000) }
+      });
       const d = r?.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
       if (d) {
         const bin = atob(d), n = bin.length >> 1, f = new Float32Array(n);
         for (let i = 0; i < n; i++) { const v = bin.charCodeAt(2 * i) | (bin.charCodeAt(2 * i + 1) << 8); f[i] = (v >= 0x8000 ? v - 0x10000 : v) / 32768; }
-        return trimSilence(f);
+        const g = findTailGlitchCut(f, 24000);
+        return trimSilence(g !== null && g > 0 && g < f.length ? f.subarray(0, g) : f);
       }
       lastErr = 'رد بلا صوت';
     } catch (e: any) {

@@ -99,7 +99,7 @@ export function parseSubs(payload: string): SubItem[] {
 
   // VTT / SRT (مع الساعات + إزالة تكرار السطور المتدحرجة في الترجمة الآلية)
   if (body.includes('-->')) {
-    let prev = new Set<string>();
+    let prev: string[] = [];
     for (const block of body.split(/\r?\n\s*\r?\n/)) {
       const lines = block.split(/\r?\n/);
       const ti = lines.findIndex((l) => l.includes('-->'));
@@ -108,9 +108,11 @@ export function parseSubs(payload: string): SubItem[] {
       const s = clockMs(a);
       const e = clockMs(b);
       const rows = lines.slice(ti + 1).map(cleanSub).filter(Boolean);
-      const rolling = prev.size >= 2; // التكرار المتدحرج خاص بالترجمة الآلية (سطران فأكثر)
-      const text = rows.filter((l) => !(rolling && prev.has(l))).join(' ').trim() || rows.join(' ').trim();
-      prev = new Set(rows);
+      // التكرار المتدحرج (ترجمة آلية): رأس المقطع الحالي يطابق ذيل السابق بالترتيب؛ يُحذف الرأس المتطابق فقط لا أي تكرار مقصود
+      let k = 0;
+      if (prev.length >= 2) for (let n = Math.min(prev.length, rows.length - 1); n >= 1 && !k; n--) if (rows.slice(0, n).every((l, i) => l === prev[prev.length - n + i])) k = n;
+      const text = rows.slice(k).join(' ').trim() || rows.join(' ').trim();
+      prev = rows;
       if (text) out.push({ text, offset: s, duration: e > s ? e - s : 2500 });
     }
   }

@@ -2,6 +2,7 @@
 // المجاني أولاً (Pollinations) ثم Gemini احتياطاً عبر البوابة. الأخطاء تُرجَع بحالة 200 مع {error} لأن وسيط AI Studio يستبدل ردود 5xx بصفحة HTML.
 import type { Express, Request, Response } from 'express';
 import { askJsonFreeFirst } from './freeLlm';
+import { reqAspect } from './userKeys';
 
 let guardsOn = false;
 
@@ -37,7 +38,7 @@ export function registerStoryboardRoutes(app: Express) {
       const people = req.body?.people === true;  // السماح بالأشخاص (شخصيات ثابتة)
       const shots = scenes.map((_, i) => Math.min(6, Math.max(1, Math.round(Number(req.body?.shots?.[i])) || 1)));
 
-      const prompt = `You are a film director designing a vertical 9:16 photo storyboard for a voice-over. The scene texts may be Arabic, French or English.
+      const prompt = `You are a film director designing a ${reqAspect().id} photo storyboard for a voice-over. The scene texts may be Arabic, French or English.
 ${known ? `Keep exactly this visual guide for the whole video: ${known}` : 'First decide ONE visual guide for the whole video (all fields short English phrases): topic, tone, palette, lighting, style.'}
 Return exactly ONE object per numbered scene, in the same order. Never split a scene into several objects: its several shots go inside that object's "prompts" array. For each scene return:
 - shot: shot type (wide, close-up, aerial, detail, low angle...)
@@ -56,7 +57,7 @@ ${scenes.map((s, i) => `${i + 1}. [shots=${shots[i]}] ${s}`).join('\n')}`;
       const got = await askJsonFreeFirst(
         prompt,
         (o: any) => Array.isArray(o?.scenes) && o.scenes.length === scenes.length && o.scenes.every((x: any) => plist(x).length >= 1),
-        { tag: 'sb' }
+        { tag: 'sb', cf: true, server: (['auto', 'pollinations', 'cloudflare', 'gemini'].includes(req.body?.server) ? req.body.server : 'auto') as any }
       );
       if (!got.data) {
         console.warn(`[sb] failed after ${Date.now() - t0}ms: ${got.reason}`);

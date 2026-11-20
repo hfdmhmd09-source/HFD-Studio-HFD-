@@ -5,6 +5,8 @@
 
 import { GeneratedVoiceResult } from './androidVoiceEngine';
 import { makeUrl } from './blobUrls';
+import { getDryFrames, registerDryFrames } from './subtitleSync';
+import { getWordTimes, registerWordTimes, WordTimes } from './wordTimes';
 
 interface StoredAudioData {
   audioBlob: Blob;
@@ -16,6 +18,8 @@ interface StoredAudioData {
   txtContent: string;
   detectedDialect?: string;
   chunkCount?: number;
+  dry?: { rms: Float32Array; hop: number };
+  wt?: WordTimes;
   savedAt: number;
 }
 
@@ -73,6 +77,8 @@ export async function saveAudioResult(result: GeneratedVoiceResult): Promise<voi
       txtContent: result.txtContent,
       detectedDialect: result.detectedDialect,
       chunkCount: result.chunkCount,
+      dry: (() => { const d = getDryFrames(result.audioBlobUrl); return d ? { rms: d.rms, hop: d.hop } : undefined; })(),
+      wt: getWordTimes(result.audioBlobUrl),
       savedAt: Date.now()
     };
 
@@ -106,6 +112,8 @@ export async function loadAudioResult(): Promise<GeneratedVoiceResult | null> {
 
     const audioBlobUrl = makeUrl(data.audioBlob);
     const mp3BlobUrl = data.mp3Blob ? makeUrl(data.mp3Blob) : audioBlobUrl;
+    if (data.dry && data.dry.rms && data.dry.rms.length) registerDryFrames(audioBlobUrl, { rms: data.dry.rms, hop: data.dry.hop });
+    if (data.wt && data.wt.w && data.wt.w.length) registerWordTimes(audioBlobUrl, data.wt);
 
     return {
       audioBlobUrl,
@@ -121,6 +129,29 @@ export async function loadAudioResult(): Promise<GeneratedVoiceResult | null> {
   } catch (err) {
     console.warn('Failed to load audio result from IndexedDB:', err);
     return null;
+  }
+}
+
+/** يحفظ توقيت الكلمات مع آخر نتيجة صوتية محفوظة (فلا يُستهلك طلب جديد بعد إعادة تحميل الصفحة) */
+export async function saveWordTimes(wt: WordTimes): Promise<void> {
+  try {
+    const db = await openDB();
+    await new Promise<void>((resolve, reject) => {
+      const st = db.transaction(STORE_NAME, 'readwrite').objectStore(STORE_NAME);
+      const g = st.get('last');
+      g.onsuccess = () => {
+        const d = g.result;
+        if (!d) { resolve(); return; }
+        d.wt = wt;
+        const p = st.put(d, 'last');
+        p.onsuccess = () => resolve();
+        p.onerror = () => reject(p.error);
+      };
+      g.onerror = () => reject(g.error);
+    });
+    db.close();
+  } catch (err) {
+    console.warn('Failed to save word times:', err);
   }
 }
 

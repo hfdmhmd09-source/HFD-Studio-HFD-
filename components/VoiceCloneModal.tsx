@@ -8,6 +8,7 @@ import { Language } from '../services/translations';
 import { voiceLibraryDb, HydratedVoiceRecord } from '../services/voiceLibraryDb';
 import { estimatePitchHz } from '../services/pitchEstimate';
 import confetti from 'canvas-confetti';
+import { useAwake } from '../services/keepAwake';
 
 export interface ClonedVoiceData {
   id: string;
@@ -134,6 +135,7 @@ export const VoiceCloneModal: React.FC<VoiceCloneModalProps> = ({
     }
   }, [modalMode]);
 
+  useAwake(isAnalyzing || isExtractingAudio);
   if (!isOpen) return null;
 
   const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {

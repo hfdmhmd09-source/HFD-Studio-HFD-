@@ -1,4 +1,4 @@
-import { getKey as userKey } from './userKeys';
+import { getKey as userKey, reqAspect } from './userKeys';
 import { cfReady, cfCreds, cfGenerate, CF_GAP_MS } from './cfImage';
 // HFD Studio - توليد صور Flux (Pollinations) بتحكم في الطابور + وصف مشاهد بالمعنى (Gemini نصي)
 import type { Express, Request, Response } from 'express';
@@ -92,7 +92,8 @@ export function registerFluxRoutes(app: Express) {
       if (wait > 0) return res.status(429).json({ limited: true, retryAfterMs: wait + 500 });
       lastStart = Date.now();
 
-      const q = `width=720&height=1280&model=flux&seed=${seed}&nologo=true`;
+      const A = reqAspect();
+      const q = `width=${A.w}&height=${A.h}&model=flux&seed=${seed}&nologo=true`;
       const enc = encodeURIComponent(prompt);
       const isGood = (o: { status: number; type: string; buf: Buffer }, withKey: boolean) =>
         o.status === 200 && /^image\/(jpeg|jpg|webp|png)/.test(o.type) && o.buf.length >= MIN_BYTES && !(!withKey && o.type.startsWith('image/png'));
@@ -124,7 +125,7 @@ export function registerFluxRoutes(app: Express) {
       const style = req.body?.style === 'islamic'
         ? 'realistic photographs related to Islam (mosques, domes, minarets, courtyards, prayer halls, desert, night sky, gardens, holy cities, a Quran on a wooden stand, prayer rugs), different in every scene'
         : 'realistic documentary photographs, different in every scene';
-      const ask = `You write image prompts for vertical 9:16 video backgrounds.
+      const ask = `You write image prompts for ${reqAspect().id} video backgrounds.
 For each numbered scene text below (it may be Arabic, French or English) write ONE English image prompt of 15-30 words: a concrete, photographic visual that expresses the meaning of that scene.
 Rules: depict literally the main subject, place, object or event that the scene text talks about (translate its meaning, do not copy words), as a real photograph (if the text is abstract or about feelings or ideas, choose one concrete everyday object or place that symbolizes it, e.g. a mask on a table, a mirror, a closed door, a path): natural light, real materials and textures, 35mm lens, shallow depth of field. Never illustration, 3D render, painting or cartoon. Every prompt must differ clearly from all the others in subject, setting, composition and lighting; no people, faces, hands, text or logos.
 Style: ${style}.

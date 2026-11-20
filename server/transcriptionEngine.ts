@@ -603,10 +603,7 @@ async function transcribeYouTubeWithGeminiUrl(
     let response: any = null;
     for (const model of TEXT_MODEL_CHAIN) {
       try {
-        response = await Promise.race([
-          ai.models.generateContent({ ...reqParams, model }),
-          new Promise((_, rej) => setTimeout(() => rej(new Error('timeout')), 90000))
-        ]);
+        response = await ai.models.generateContent({ ...reqParams, model, config: { ...((reqParams as any).config || {}), abortSignal: AbortSignal.timeout(90000) } });
         if ((response?.text || '').trim()) break;
         diag['Gemini'] = 'رد فارغ';
       } catch (e: any) {
@@ -888,7 +885,7 @@ async function transcribeYouTubeLegacy(
 
   // 7. Universal Speech-To-Text Audio Extraction (yt-dlp Audio Stream + Gemini AI STT)
   try {
-    const audioPath = await extractAudioFileWithYtDlp(`https://www.youtube.com/watch?v=${videoId}`, `yt_${videoId}`);
+    const audioPath = await extractAudioFileWithYtDlp(`https://www.youtube.com/watch?v=${videoId}`, `yt_${videoId}_${Date.now()}`);
     if (audioPath) {
       const sttResult = await transcribeAudioFileWithGemini(audioPath, preferredLang);
       if (sttResult && sttResult.transcript && sttResult.transcript.trim()) {
@@ -1441,10 +1438,7 @@ async function geminiSegment(ai: any, videoId: string, from: number, to: number 
   let last = 'no response';
   for (const model of TEXT_MODEL_CHAIN.slice(0, 3)) {
     try {
-      const resp: any = await Promise.race([
-        ai.models.generateContent({ ...req, model }),
-        new Promise((_, rej) => setTimeout(() => rej(new Error('timeout')), 75000))
-      ]);
+      const resp: any = await ai.models.generateContent({ ...req, model, config: { ...((req as any).config || {}), abortSignal: AbortSignal.timeout(75000) } });
       const text = String(resp?.text || '').trim();
       if (!text) { last = 'رد فارغ'; continue; }
       const rows: { text: string; sec: number }[] = [];
@@ -1495,7 +1489,8 @@ async function geminiYouTube(videoId: string, lengthSec: number): Promise<{ rows
 
 async function transcribeYouTubeCore(
   videoId: string,
-  preferredLang: string = 'ar'
+  preferredLang: string = 'ar',
+  noGemini: boolean = false
 ): Promise<YtCore> {
   const t0 = Date.now();
   for (const k of Object.keys(diag)) { if (k !== 'yt-dlp') delete diag[k]; }
@@ -1576,6 +1571,10 @@ async function transcribeYouTubeCore(
     if (transcript.trim()) return { title: title || 'YouTube Video', author, transcript: transcript.trim(), chunks, durationMinutes, items: rawItems, approx: false };
   }
 
+  // لا ترجمة جاهزة: إن لم يُسمح بـGemini نُبلغ المستدعي بتقدير الطلبات ليسأل المستخدم
+  if (noGemini && getKey('gemini')) {
+    throw Object.assign(new Error('NEEDS_GEMINI'), { needsGemini: true, calls: lengthSec > 780 ? Math.ceil(lengthSec / 600) : 1 });
+  }
   // لا ترجمة جاهزة: تفريغ الصوت عبر Gemini (مقاطع متوازية للطويل)
   console.log(`[yt] لا ترجمة جاهزة → Gemini (مدة ${lengthSec}ث)`);
   try {
@@ -1591,7 +1590,7 @@ async function transcribeYouTubeCore(
   // آخر حل: تحميل الصوت (للمقاطع القصيرة فقط، الحد 15MB)
   if (!lengthSec || lengthSec <= 900) {
     try {
-      const audioPath = await extractAudioFileWithYtDlp(`https://www.youtube.com/watch?v=${videoId}`, `yt_${videoId}`);
+      const audioPath = await extractAudioFileWithYtDlp(`https://www.youtube.com/watch?v=${videoId}`, `yt_${videoId}_${Date.now()}`);
       if (audioPath) {
         const s = await transcribeAudioFileWithGemini(audioPath, preferredLang);
         if (s && s.transcript.trim()) {
@@ -1605,11 +1604,12 @@ async function transcribeYouTubeCore(
 
 export async function transcribeYouTube(
   videoId: string,
-  preferredLang: string = 'ar'
+  preferredLang: string = 'ar',
+  opts?: { noGemini?: boolean }
 ): Promise<YtCore> {
   const t0 = Date.now();
   try {
-    const r = await transcribeYouTubeCore(videoId, preferredLang);
+    const r = await transcribeYouTubeCore(videoId, preferredLang, !!opts?.noGemini);
     console.log(`[yt] تم ms=${Date.now() - t0} chars=${r.transcript.length}`);
     return r;
   } catch (e: any) {

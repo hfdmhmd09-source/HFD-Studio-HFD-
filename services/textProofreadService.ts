@@ -19,7 +19,16 @@ export function splitForProofread(text: string, max = 1800): Piece[] {
     const pieces: string[] = [];
     for (const s of sents) {
       if (s.length <= max) pieces.push(s);
-      else for (let i = 0; i < s.length; i += max) pieces.push(s.slice(i, i + max));
+      else {
+        // قصّ عند آخر مسافة قبل الحد بدل منتصف الكلمة
+        let i = 0;
+        while (i < s.length) {
+          let j = Math.min(s.length, i + max);
+          if (j < s.length) { const k = s.lastIndexOf(' ', j); if (k > i + max * 0.5) j = k + 1; }
+          pieces.push(s.slice(i, j));
+          i = j;
+        }
+      }
     }
     pieces.forEach((p, pi) => units.push({ t: p, sep: pi < pieces.length - 1 ? '' : lineSep }));
   });

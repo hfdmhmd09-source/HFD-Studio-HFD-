@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { proofreadText } from '../services/textProofreadService';
+import { proofreadText, splitForProofread } from '../services/textProofreadService';
 import { smartDiacritize, resetSmartRead, isGeminiDown } from '../services/smartReadService';
 import { cleanTextPure } from '../services/textCleanService';
 import { summarizeText, SummarizeLevel } from '../services/textSummarizeService';
@@ -189,6 +189,7 @@ const TextEditToolbar: React.FC<Props> = ({ value, onChange, isDarkMode, lang, i
     window.clearTimeout(noteTimer.current);
     noteTimer.current = window.setTimeout(() => setNote(''), 2600);
   };
+  const reqTxt = (n: number) => (lang === 'ar' ? `≈ ${n} طلب Gemini` : `≈ ${n} Gemini req.`);
 
   const undo = () => {
     commitNow();
@@ -317,7 +318,7 @@ const TextEditToolbar: React.FC<Props> = ({ value, onChange, isDarkMode, lang, i
 
     // «قراءة» تقرأ كل النص دائماً، و«قراءة المحدد» تقرأ آخر تحديد محفوظ فقط
     const rawTarget = onlySelected ? selText : valueRef.current;
-    if (!rawTarget.trim()) return;
+    if (!rawTarget.trim()) { flash(t.emptyText); return; }
     const src = cleanTextPure(rawTarget, { tashkeel: false, emoji: true, inlineTime: true });
     const chunks = splitForSpeech(src, 400);
     if (!chunks.length) return;
@@ -382,9 +383,10 @@ const TextEditToolbar: React.FC<Props> = ({ value, onChange, isDarkMode, lang, i
   const startProof = async () => {
     commitNow();
     const src = valueRef.current;
-    if (!src.trim()) return;
+    if (!src.trim()) { flash(t.emptyText); return; }
     stopSpeak();
     cancelProof.current = false;
+    flash(reqTxt(splitForProofread(src).filter((p) => p.t.trim()).length));
     setProof({ busy: true, progress: '', fixed: '', changed: 0, total: 0, skipped: 0 });
     try {
       const r = await proofreadText(
@@ -569,7 +571,7 @@ const TextEditToolbar: React.FC<Props> = ({ value, onChange, isDarkMode, lang, i
     <div className={`flex flex-wrap gap-x-4 gap-y-1 text-xs font-bold ${isDarkMode ? 'text-slate-200' : 'text-slate-700'}`}>
       <label className="flex items-center gap-1.5 cursor-pointer">
         <input type="checkbox" checked={optSmartRead} onChange={(e) => setOptSmartRead(e.target.checked)} />
-        ✨ {t.smartRead}
+        ✨ {t.smartRead} ({reqTxt(Math.ceil(value.length / 400))})
       </label>
       <label className="flex items-center gap-1.5 cursor-pointer">
         <input type="checkbox" checked={optInline} onChange={(e) => setOptInline(e.target.checked)} />
@@ -657,7 +659,7 @@ const TextEditToolbar: React.FC<Props> = ({ value, onChange, isDarkMode, lang, i
             style={{ fontSize: `${fontSize}px`, lineHeight: 1.9 }}
           />
           <div className={`text-xs font-mono font-bold ${isDarkMode ? 'text-slate-400' : 'text-slate-500'}`}>
-            {wordCount} {t.words} · {value.length}
+            {wordCount} {t.words} · {value.length} {t.chars}
           </div>
           {opts && <div className="max-h-[35dvh] overflow-auto">{opts}</div>}
           {noteEl}
@@ -745,6 +747,7 @@ const TextEditToolbar: React.FC<Props> = ({ value, onChange, isDarkMode, lang, i
                 <input type="checkbox" className="mt-0.5" checked={sumKeep} onChange={(e) => setSumKeep(e.target.checked)} />
                 <span>{t.sumKeep}</span>
               </label>
+              <div className={`text-[11px] font-bold ${isDarkMode ? 'text-slate-400' : 'text-slate-500'}`}>{reqTxt(splitForProofread(value, 3000).filter((p) => p.t.trim().length >= 150).length)}</div>
               <div className="flex gap-2 pt-1">
                 <button type="button" className={`${btn} flex-1 !bg-emerald-600 !text-white !border-emerald-700`} onClick={startSummarize}>✂️ {t.sumStart}</button>
                 <button type="button" className={`${btn} flex-1`} onClick={closeSummarize}>✕ {t.cancel}</button>

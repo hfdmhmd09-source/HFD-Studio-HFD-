@@ -22,9 +22,20 @@ import {
 } from 'lucide-react';
 import { SceneItem } from '../services/sceneImageService';
 import { educationDetector, EducationValueType } from '../services/educationDetector';
-import { loadSubLangs, ensureSubTranslations, subTracks, fitTracks, type SubLang } from '../services/subLangs';
-import { drawImageText } from '../services/imageText';
-import { buildTimedSubtitles, splitSentences, getSubOffset, setSubOffset, shiftSubs, pickSubtitle } from '../services/subtitleSync';
+import { loadSubLangs, saveSubLangs, ensureSubTranslations, subTracks, fitTracks, fitPaged, fitChunk, type SubLang } from '../services/subLangs';
+import { drawImageText, IMG_TEXT_Y } from '../services/imageText';
+import { drawWatermark } from '../services/watermark';
+import { drawHook, drawHookBg, hookPreviewText, loadHook } from '../services/hook';
+import { ensureHookImage } from '../services/hookImage';
+import { drawCta, ctaLine, loadCta } from '../services/ctaCard';
+import { canvasDir } from '../services/canvasText';
+import { getSubStyle } from '../services/subStyles';
+import { findAspect } from '../services/aspects';
+import { buildTimedSubtitles, splitSentences, getSubOffset, setSubOffset, shiftSubs, pickSubtitle, getSyncInfo, subFrac, getSubChunk, setSubChunk, wordChunk } from '../services/subtitleSync';
+import { transcribeWords, registerWordTimes, getWordTimes } from '../services/wordTimes';
+import { saveWordTimes } from '../services/audioResultStore';
+import { detectLang } from '../services/langDetect';
+import { stripCues } from '../services/cueStrip';
 
 interface VideoPreviewOverlayModalProps {
   isOpen: boolean;
@@ -46,6 +57,9 @@ interface VideoPreviewOverlayModalProps {
   isExportingVideo?: boolean;
   videoProgress?: number;
   lang?: 'ar' | 'fr' | 'en';
+  aspectId?: string;
+  islamicShowText?: boolean;
+  onSubLangsChange?: (l: SubLang[]) => void;
 }
 
 interface TimedSubtitleEntry {
@@ -74,7 +88,10 @@ export const VideoPreviewOverlayModal: React.FC<VideoPreviewOverlayModalProps> =
   onTriggerExport,
   isExportingVideo = false,
   videoProgress = 0,
-  lang = 'ar'
+  lang = 'ar',
+  aspectId,
+  islamicShowText = false,
+  onSubLangsChange
 }) => {
   const isAr = lang === 'ar';
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -108,20 +125,47 @@ export const VideoPreviewOverlayModal: React.FC<VideoPreviewOverlayModalProps> =
   }, [isOpen]);
 
   // Low-resolution 9:16 canvas settings (360x640 for lightweight, silky-smooth 60fps preview)
-  const CANVAS_WIDTH = 360;
-  const CANVAS_HEIGHT = 640;
+  const asp = findAspect(aspectId);
+  const CANVAS_WIDTH = Math.round(asp.w / 2);
+  const CANVAS_HEIGHT = Math.round(asp.h / 2);
   const totalDuration = Math.max(duration || 1, 1);
 
   // ترجمة موقَّتة من الصوت الفعلي (تحليل محلي)؛ حتى اكتمال التحليل يُستعمل التقدير
   const [synced, setSynced] = useState<{ key: string; subs: TimedSubtitleEntry[] } | null>(null);
   const [subOff, setSubOff] = useState<number>(getSubOffset);
+  const [wtBusy, setWtBusy] = useState(false);
+  const [wtMsg, setWtMsg] = useState('');
+  const [wtVer, setWtVer] = useState(0);
+  const [chunkN, setChunkN] = useState<number>(getSubChunk);
+  const hasWt = !!synced && synced.subs.some((s: any) => s.wt);
+  const [panel, setPanelS] = useState<'' | 't' | 'v'>(() => { try { const v = localStorage.getItem('hfd_prev_panel'); return v === 't' || v === 'v' ? v : ''; } catch { return ''; } });
+  const setPanel = (p: '' | 't' | 'v') => { setPanelS(p); try { localStorage.setItem('hfd_prev_panel', p); } catch { /* تجاهل */ } };
+
+  // توقيت دقيق لكل كلمة: طلب واحد لكل 50 ث من الصوت (Whisper على Cloudflare)، يُحفظ مع النتيجة
+  const runWt = async () => {
+    if (wtBusy || !audioBlobUrl) return;
+    setWtBusy(true); setWtMsg(isAr ? 'جارٍ التفريغ…' : 'Transcribing…');
+    try {
+      const words = splitSentences(text).join(' ').split(' ').filter(Boolean);
+      const wt = await transcribeWords(audioBlobUrl, words, detectLang(text) || undefined, (i, n) => setWtMsg((isAr ? 'جارٍ التفريغ ' : 'Transcribing ') + i + '/' + n));
+      registerWordTimes(audioBlobUrl, wt);
+      saveWordTimes(wt);
+      setWtVer((v) => v + 1);
+
+      setWtMsg('');
+    } catch (e: any) {
+      setWtMsg(String(e?.message || e).slice(0, 120));
+    } finally {
+      setWtBusy(false);
+    }
+  };
   const syncKey = `${audioBlobUrl}|${text}|${totalDuration}`;
   useEffect(() => {
     if (!isOpen || !audioBlobUrl || (srtContent && srtContent.includes('-->'))) return;
     let alive = true;
     buildTimedSubtitles(splitSentences(text), audioBlobUrl, totalDuration).then((subs) => { if (alive) setSynced({ key: syncKey, subs }); }).catch(() => {});
     return () => { alive = false; };
-  }, [isOpen, audioBlobUrl, text, totalDuration, srtContent]);
+  }, [isOpen, audioBlobUrl, text, totalDuration, srtContent, wtVer]);
 
   // Compute timed subtitles matching video export engine
   const baseSubtitles: TimedSubtitleEntry[] = React.useMemo(() => {
@@ -160,11 +204,8 @@ export const VideoPreviewOverlayModal: React.FC<VideoPreviewOverlayModalProps> =
 
     if (synced && synced.key === syncKey) return synced.subs;
     // Fallback: Sentence-based timing proportionally distributed
-    const cleanText = text.replace(/\[[\s\S]*?\]/g, '').replace(/\([\s\S]*?\)/g, '').trim();
-    const sentences = cleanText
-      .split(/[.،؛!؟\n]+/)
-      .map((s) => s.trim())
-      .filter((s) => s.length > 0);
+    const cleanText = stripCues(text).trim();
+    const sentences = splitSentences(cleanText);
 
     const totalChars = sentences.reduce((sum, s) => sum + s.length, 0) || 1;
     let accumulated = 0;
@@ -178,7 +219,20 @@ export const VideoPreviewOverlayModal: React.FC<VideoPreviewOverlayModalProps> =
     });
   }, [text, srtContent, totalDuration, synced, syncKey]);
   const timedSubtitles: TimedSubtitleEntry[] = React.useMemo(() => shiftSubs(baseSubtitles, subOff), [baseSubtitles, subOff]);
-  const [subLangs] = React.useState<SubLang[]>(() => loadSubLangs());
+  const [subLangs, setSubLangsLocal] = React.useState<SubLang[]>(() => loadSubLangs());
+  React.useEffect(() => { if (isOpen) setSubLangsLocal(loadSubLangs()); }, [isOpen]);
+  // تبديل لغة الترجمة من داخل المعاينة: نفس إعداد التطبيق (يُحفظ ويسري على التصدير)، وتبقى لغة واحدة على الأقل
+  const toggleSubLang = (l: SubLang) => {
+    const n = subLangs.includes(l) ? subLangs.filter((x: SubLang) => x !== l) : [...subLangs, l];
+    if (!n.length) return;
+    const o = (['ar', 'fr', 'en', 'ta'] as SubLang[]).filter((x: SubLang) => n.includes(x));
+    setSubLangsLocal(o);
+    saveSubLangs(o);
+    onSubLangsChange?.(o);
+  };
+  // تكبير شاشة المعاينة (يُحفظ لكل جهاز)
+  const [big, setBig] = React.useState<boolean>(() => { try { return localStorage.getItem('hfd_prev_big') === '1'; } catch { return false; } });
+  const toggleBig = () => setBig((b: boolean) => { const v = !b; try { localStorage.setItem('hfd_prev_big', v ? '1' : '0'); } catch { /* ignore */ } return v; });
   const [trVer, setTrVer] = React.useState(0);
   React.useEffect(() => {
     if (!isOpen || subLangs.every((l: SubLang) => l === 'ar')) return;
@@ -186,6 +240,19 @@ export const VideoPreviewOverlayModal: React.FC<VideoPreviewOverlayModalProps> =
     ensureSubTranslations(baseSubtitles.map((s) => s.text), subLangs).then(() => { if (on) setTrVer((v: number) => v + 1); });
     return () => { on = false; };
   }, [isOpen, baseSubtitles, subLangs]);
+  React.useEffect(() => {
+    const h = loadHook();
+    if (!isOpen || !h.on || !h.title.trim() || subLangs.every((l: SubLang) => l === 'ar')) return;
+    let on = true;
+    ensureSubTranslations([h.title.trim()], subLangs).then(() => { if (on) setTrVer((v: number) => v + 1); });
+    return () => { on = false; };
+  }, [isOpen, subLangs]);
+  React.useEffect(() => {
+    if (!isOpen) return;
+    let on = true;
+    ensureHookImage(loadHook().img).then(() => { if (on) setTrVer((v: number) => v + 1); }).catch(() => {});
+    return () => { on = false; };
+  }, [isOpen]);
 
   // Determine current scene index based on fixed 15-second Storyboard interval
   const SCENE_DURATION = getDynamicInterval(totalDuration); // للمشاهد بلا توقيت فقط (مثل التصدير)
@@ -287,12 +354,14 @@ export const VideoPreviewOverlayModal: React.FC<VideoPreviewOverlayModalProps> =
         if (!img || !img.complete || img.naturalWidth === 0) return;
         ctx.save();
         ctx.globalAlpha = Math.max(0, Math.min(1, alpha));
-        const scale = Math.max(width / img.naturalWidth, height / img.naturalHeight) * pose.z;
-        const sw = img.naturalWidth * scale;
-        const sh = img.naturalHeight * scale;
+        const srcW = img.naturalWidth;
+        const srcH = img.naturalHeight * 0.94; // نفس قصّ التصدير (آخر 6%)
+        const scale = Math.max(width / srcW, height / srcH) * pose.z;
+        const sw = srcW * scale;
+        const sh = srcH * scale;
         const sx = (width - sw) / 2 + pose.ox * (sw - width) / 2;
         const sy = (height - sh) / 2 + pose.oy * (sh - height) / 2;
-        ctx.drawImage(img, sx, sy, sw, sh);
+        ctx.drawImage(img, 0, 0, srcW, srcH, sx, sy, sw, sh);
         ctx.restore();
       };
 
@@ -331,8 +400,9 @@ export const VideoPreviewOverlayModal: React.FC<VideoPreviewOverlayModalProps> =
         ctx.fillRect(0, 0, width, height);
       }
 
-      // 2. Top Header Branding Badge & 15-Second Scene Indicator
-      ctx.fillStyle = 'rgba(255, 255, 255, 0.95)';
+      { const hp = loadHook(); if (hp.place === 'in' && time < hp.sec && hookPreviewText(subLangs)) drawHookBg(ctx, width, height, time, hp.sec); }
+      // 2. شريط التطبيق العلوي (اختياري، مطفأ افتراضياً)
+      ctx.fillStyle = loadCta().brand ? 'rgba(255, 255, 255, 0.95)' : 'rgba(0, 0, 0, 0)';
       ctx.font = 'bold 13px "Cairo", "Tajawal", sans-serif';
       ctx.textAlign = 'center';
       ctx.fillText('🎙️ HFD Studio', width / 2, 32);
@@ -397,53 +467,66 @@ export const VideoPreviewOverlayModal: React.FC<VideoPreviewOverlayModalProps> =
 
       // نص مكتوب على صورة المشهد (إن وُجد)
       drawImageText(ctx, width, height, (sceneItemsRef.current[sceneIndex] as any)?.overlay);
+      { const hp0 = loadHook(); const hs = hp0.sec; if (hp0.place !== 'pre' && time < hs) { const hk = hookPreviewText(subLangs); if (hk) drawHook(ctx, width, height, hk, time, hs); } }
+      drawCta(ctx, width, height, loadCta().on ? ctaLine(text) : '', time, totalDuration, loadHook().on && loadHook().place !== 'pre' ? loadHook().sec : 0, ((sceneItemsRef.current[sceneIndex] as any)?.overlay?.text ? IMG_TEXT_Y[(sceneItemsRef.current[sceneIndex] as any).overlay.pos as 'top'] : undefined));
+      drawWatermark(ctx, width, height, undefined, time, false, { hookSec: loadHook().on && loadHook().place !== 'pre' ? loadHook().sec : 0, total: totalDuration });
 
       // 3. BURN-IN SUBTITLES (Lower third of 9:16 frame)
-      if (showSubtitles) {
+      if (showSubtitles && !(islamicShowText && (sceneItemsRef.current[sceneIndex] as any)?.bgKind === 'islamic-draw')) {
         // v94: نفس منطق التصدير (حجم الترجمة + ضبط تلقائي) بمقياس المعاينة
-        const k = width / 1080;
+        const k = Math.min(width, height) / 1080;
         const subBoxWidth = width - 36;
         const subBoxX = 18;
-        const baseSize = (subtitleSize === 'xl' ? 46 : subtitleSize === 'large' ? 38 : 27) * k;
+        const ss = getSubStyle();
+        const baseSize = (subtitleSize === 'xl' ? 46 : subtitleSize === 'large' ? 38 : 27) * k * ss.scale;
         const minSize = 27 * k;
         const maxTextW = subBoxWidth - 36 * k;
         const tracks = subTracks(currentSubText, subLangs);
-        const fit = fitTracks(ctx, tracks, maxTextW, baseSize, minSize, 3 * k);
+        const ch = chunkN ? wordChunk(subNow, time, chunkN) : null;
+        const fit: ReturnType<typeof fitPaged> & { fonts?: number[] } = ch ? fitChunk(ctx, currentSubText, subLangs, ch.text, maxTextW, baseSize, subFrac(subNow, time)) : fitPaged(ctx, tracks, maxTextW, baseSize, subFrac(subNow, time));
         const fontPx = fit.fontPx;
         const lines = fit.lines;
-        const displayLines = lines.slice(0, tracks.length > 1 ? 6 : 4);
-        const lineHeight = Math.round(fontPx * 1.35);
-        const subBoxHeight = Math.max(110 * k, displayLines.length * lineHeight + 46 * k);
-        const subY = showWaveform ? height * 0.70 : height * 0.74;
+        const displayLines = lines.slice(0, ch || tracks.length > 1 ? 6 : 4);
+        const fonts = displayLines.map((_l, i) => (fit.fonts ? fit.fonts[i] : fontPx));
+        const hs = fonts.map((f) => Math.round(f * 1.35));
+        const cy: number[] = [];
+        hs.forEach((h, i) => cy.push(i ? cy[i - 1] + (hs[i - 1] + h) / 2 : 0));
+        const subBoxHeight = Math.max(110 * k, hs.reduce((a, b) => a + b, 0) + 46 * k);
+        const subY = showWaveform ? height * Math.min(0.70, ss.y) : height * ss.y;
 
-        ctx.fillStyle = 'rgba(2, 6, 23, 0.88)';
-        if (ctx.roundRect) {
-          ctx.beginPath();
-          ctx.roundRect(subBoxX, subY, subBoxWidth, subBoxHeight, 14);
-          ctx.fill();
-        } else {
-          ctx.fillRect(subBoxX, subY, subBoxWidth, subBoxHeight);
+        if (ss.fill) {
+          const bx = ss.full ? 0 : subBoxX, bw = ss.full ? width : subBoxWidth;
+          ctx.fillStyle = ss.fill;
+          if (ctx.roundRect && ss.radius > 0) {
+            ctx.beginPath();
+            ctx.roundRect(bx, subY, bw, subBoxHeight, ss.radius * k);
+            ctx.fill();
+          } else {
+            ctx.fillRect(bx, subY, bw, subBoxHeight);
+          }
+          if (ss.border) { ctx.strokeStyle = ss.border; ctx.lineWidth = 1.2; ctx.stroke(); }
         }
-        ctx.strokeStyle = 'rgba(255, 255, 255, 0.16)';
-        ctx.lineWidth = 1.2;
-        ctx.stroke();
 
-        const startLineY = subY + (subBoxHeight - (displayLines.length - 1) * lineHeight) / 2 + fontPx * 0.3;
-        const hlWord = tracks.length === 1 && fx.subHl !== 'off' && subNow && subNow.end > subNow.start
-          ? activeWordIndex(currentSubText, (time - subNow.start) / (subNow.end - subNow.start))
+        const startLineY = subY + (subBoxHeight - (cy.length ? cy[cy.length - 1] : 0)) / 2;
+        const hlWord = ch ? (chunkN > 1 && fx.subHl !== 'off' ? ch.local : -1) : tracks.length === 1 && fx.subHl !== 'off' && subNow && subNow.end > subNow.start
+          ? activeWordIndex(currentSubText, subFrac(subNow, time))
           : -1;
-        let wordsBefore = 0;
+        let wordsBefore = fit.wordOffset;
         displayLines.forEach((line, lIdx) => {
-          const lineY = startLineY + lIdx * lineHeight;
-          ctx.font = `bold ${fontPx}px "Cairo", "Tajawal", sans-serif`;
+          const lineY = startLineY + cy[lIdx] + fonts[lIdx] * 0.3;
+          ctx.font = `bold ${fonts[lIdx]}px "Cairo", "Tajawal", sans-serif`;
           ctx.textAlign = 'center';
-          ctx.strokeStyle = 'rgba(0, 0, 0, 0.95)';
-          ctx.lineWidth = 3;
-          ctx.strokeText(line, width / 2, lineY);
-          ctx.fillStyle = fit.tIdx[lIdx] ? '#fde68a' : '#ffffff';
+          ctx.direction = canvasDir(line);
+          ctx.strokeStyle = ss.stroke;
+          ctx.lineWidth = ss.strokeW * k * 1.5;
+          if (ss.strokeW > 0) ctx.strokeText(line, width / 2, lineY);
+          ctx.fillStyle = fit.tIdx[lIdx] ? ss.color2 : ss.color;
+          ctx.shadowColor = ss.glow || 'transparent'; ctx.shadowBlur = ss.glow ? 14 * k : 0;
           ctx.fillText(line, width / 2, lineY);
-          if (hlWord >= 0) drawLineHighlight(ctx, line, hlWord - wordsBefore, width / 2, lineY, fx.subHl);
+          ctx.shadowBlur = 0; ctx.shadowColor = 'transparent';
+          if (hlWord >= 0 && !(ch && fit.tIdx[lIdx])) drawLineHighlight(ctx, line, hlWord - wordsBefore, width / 2, lineY, fx.subHl);
           wordsBefore += line.split(' ').length;
+          ctx.direction = 'inherit';
         });
       }
 
@@ -487,7 +570,7 @@ export const VideoPreviewOverlayModal: React.FC<VideoPreviewOverlayModalProps> =
         }
       }
     },
-    [fx, motionMode, CANVAS_WIDTH, CANVAS_HEIGHT, totalDuration, SCENE_DURATION, isAr, isEducationMode, educationValueType, text, showSubtitles, waveformPoints, isPlaying, sceneItems.length, subtitleSize, showWaveform, subLangs, trVer]
+    [fx, motionMode, CANVAS_WIDTH, CANVAS_HEIGHT, totalDuration, SCENE_DURATION, isAr, isEducationMode, educationValueType, text, showSubtitles, waveformPoints, isPlaying, sceneItems.length, subtitleSize, showWaveform, subLangs, trVer, chunkN, islamicShowText]
   );
 
   // Audio animation frame synchronization loop
@@ -623,8 +706,16 @@ export const VideoPreviewOverlayModal: React.FC<VideoPreviewOverlayModalProps> =
                 {isAr ? 'معاينة سريعة' : 'Quick Preview'}
               </h3>
               <span className="text-[11px] font-mono font-bold px-1.5 py-0.5 rounded bg-purple-500/20 text-purple-400 border border-purple-500/30">
-                9:16
+                {asp.id}
               </span>
+              <button
+                type="button"
+                onClick={toggleBig}
+                className="text-[10px] font-bold px-1.5 py-0.5 rounded border border-slate-500/50 text-slate-300 hover:bg-slate-700/40 active:scale-95 transition-all"
+                title={isAr ? 'تكبير أو تصغير شاشة المعاينة' : 'Enlarge or shrink the preview'}
+              >
+                {big ? (isAr ? '⤡ تصغير' : '⤡ Shrink') : (isAr ? '⤢ تكبير' : '⤢ Enlarge')}
+              </button>
             </div>
             <p className="text-[12px] text-slate-400 truncate leading-tight mt-0.5">
               {isAr ? 'تدقيق تطابق النصوص والتوقيت...' : 'Check text & timing synchronization...'}
@@ -663,8 +754,8 @@ export const VideoPreviewOverlayModal: React.FC<VideoPreviewOverlayModalProps> =
                   type="button"
                   onClick={() => { onClose(); onTriggerExport(); }}
                   disabled={isExportingVideo}
-                  title={isAr ? 'تحميل MP4' : 'Download MP4'}
-                  aria-label={isAr ? 'تحميل MP4' : 'Download MP4'}
+                  title={isAr ? 'تنزيل MP4' : 'Download MP4'}
+                  aria-label={isAr ? 'تنزيل MP4' : 'Download MP4'}
                   className="px-2 py-0.5 rounded-lg bg-blue-600 text-white disabled:opacity-50 flex items-center active:scale-95"
                 >
                   <Download className="w-3.5 h-3.5" />
@@ -672,16 +763,63 @@ export const VideoPreviewOverlayModal: React.FC<VideoPreviewOverlayModalProps> =
               </div>
             </div>
 
-            <div className="mt-1.5 flex items-center gap-2 text-[10px] text-slate-400" dir="ltr">
-              <span className="shrink-0 font-bold">{isAr ? 'تأخير الترجمة' : 'Sub delay'}</span>
-              <input
-                type="range" min={-1.5} max={1.5} step={0.05} value={subOff}
-                onChange={(e) => { const v = parseFloat(e.target.value); setSubOff(v); setSubOffset(v); }}
-                className="flex-1 min-w-0"
-              />
-              <span className="shrink-0 w-11 text-center font-mono">{subOff > 0 ? '+' : ''}{subOff.toFixed(2)}s</span>
-              <button type="button" onClick={() => { setSubOff(0); setSubOffset(0); }} className="shrink-0 px-1.5 rounded bg-slate-200 dark:bg-slate-800" aria-label="reset">↺</button>
+            {/* صف واحد: التوقيت والعرض (لوحتان مطويتان، تُحفظ آخر حالة) */}
+            <div className="mt-1.5 flex items-center gap-1.5 text-[10px]" dir={isAr ? 'rtl' : 'ltr'}>
+              <button type="button" onClick={() => setPanel(panel === 't' ? '' : 't')} className={'flex-1 min-w-0 px-2 py-1 rounded-lg font-bold truncate border ' + (panel === 't' ? 'bg-sky-600 border-sky-500 text-white' : 'bg-slate-200 dark:bg-slate-800 border-transparent text-slate-600 dark:text-slate-300')}>
+                ⏱ {isAr ? 'التوقيت' : 'Timing'} <span className="font-mono" dir="ltr">{subOff > 0 ? '+' : ''}{subOff.toFixed(2)}s</span>{!!audioBlobUrl && !hasWt && <span className="text-amber-400"> ●</span>} {panel === 't' ? '▲' : '▼'}
+              </button>
+              <button type="button" onClick={() => setPanel(panel === 'v' ? '' : 'v')} className={'flex-1 min-w-0 px-2 py-1 rounded-lg font-bold truncate border ' + (panel === 'v' ? 'bg-sky-600 border-sky-500 text-white' : 'bg-slate-200 dark:bg-slate-800 border-transparent text-slate-600 dark:text-slate-300')}>
+                💬 {isAr ? 'العرض: ' : 'Show: '}{chunkN === 0 ? (isAr ? 'جملة' : 'Sentence') : chunkN === 1 ? (isAr ? 'كلمة' : '1 word') : chunkN === 2 ? (isAr ? 'كلمتان' : '2 words') : (isAr ? '3 كلمات' : '3 words')} {panel === 'v' ? '▲' : '▼'}
+              </button>
             </div>
+            {panel === 't' && (
+              <div className="mt-1 p-2 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900/80 space-y-1">
+              <div className="mt-1.5 flex items-center gap-2 text-[10px] text-slate-400" dir="ltr">
+                <span className="shrink-0 font-bold">{isAr ? 'تأخير الترجمة' : 'Sub delay'}</span>
+                <input
+                  type="range" min={-1.5} max={1.5} step={0.05} value={subOff}
+                  onChange={(e) => { const v = parseFloat(e.target.value); setSubOff(v); setSubOffset(v); }}
+                  className="flex-1 min-w-0"
+                />
+                <span className="shrink-0 w-11 text-center font-mono">{subOff > 0 ? '+' : ''}{subOff.toFixed(2)}s</span>
+                <button type="button" onClick={() => { setSubOff(0); setSubOffset(0); }} className="shrink-0 px-1.5 rounded bg-slate-200 dark:bg-slate-800" aria-label="reset">↺</button>
+              </div>
+              {(() => {
+                const si = getSyncInfo();
+                if (si.src === 'none' || !synced) return null;
+                const srcAr = si.src === 'words' ? 'أزمنة الكلمات' : si.src === 'dry' ? 'صوت بشري' : si.src === 'mix' ? 'الدمج' : 'تقدير';
+                return (
+                  <div className="mt-0.5 text-[9px] text-slate-500 leading-snug" dir={isAr ? 'rtl' : 'ltr'}>
+                    {(isAr ? 'التوقيت: ' : 'Timing: ') + srcAr + (si.src === 'words' ? '' : ' · ' + (isAr ? 'وقفات ' : 'pauses ') + si.pauses + '/' + si.need + ' · ' + (si.dp ? (isAr ? 'ديناميكي' : 'dynamic') : (isAr ? 'تناسبي' : 'proportional')) + ' · ' + si.gap + 's')}
+                  </div>
+                );
+              })()}
+              {isOpen && !!audioBlobUrl && (
+                <div className="mt-0.5 flex items-center gap-1.5 text-[9px]" dir={isAr ? 'rtl' : 'ltr'}>
+                  <button type="button" disabled={wtBusy} onClick={runWt} className="shrink-0 px-2 py-0.5 rounded bg-slate-200 dark:bg-slate-800 disabled:opacity-50">{wtBusy ? '…' : (isAr ? '🎯 توقيت دقيق' : '🎯 Exact timing')}</button>
+                  <span className="min-w-0 text-slate-500 leading-snug">{wtMsg || (() => { const w = getWordTimes(audioBlobUrl); return w ? (isAr ? 'كلمات: ' : 'Words: ') + w.m + '/' + w.n + (w.g === 'segment' ? (isAr ? ' (بدقة المقطع)' : ' (segment-level)') : '') : ''; })()}</span>
+                </div>
+              )}
+                {isOpen && !!audioBlobUrl && !hasWt && !wtBusy && (
+                  <div className="text-[10px] font-bold text-amber-500 leading-snug" dir={isAr ? 'rtl' : 'ltr'}>
+                    {isAr ? '⚠ التوقيت الدقيق لم يُطبَّق بعد: التوقيت الحالي تقديري. اضغط «🎯 توقيت دقيق» (≈ ' : '⚠ Exact timing not applied yet: current timing is an estimate. Tap "🎯 Exact timing" (≈ '}{Math.max(1, Math.ceil(totalDuration / 50))}{isAr ? ' طلب Cloudflare مجاني، ويُحفظ بعدها).' : ' free Cloudflare requests, then saved).'}
+                  </div>
+                )}
+              </div>
+            )}
+            {panel === 'v' && isOpen && !!audioBlobUrl && (
+              <div className="mt-1 p-2 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900/80 space-y-1">
+              <div className="flex items-center gap-1 text-[10px]" dir={isAr ? 'rtl' : 'ltr'}>
+                <span className="shrink-0 text-slate-500">{isAr ? 'العرض' : 'Show'}</span>
+                {[0, 1, 2, 3].map((n) => (
+                  <button key={n} type="button" disabled={n > 0 && !hasWt} onClick={() => { setChunkN(n); setSubChunk(n); }} className={'px-2 py-0.5 rounded disabled:opacity-40 ' + (chunkN === n ? 'bg-sky-600 text-white' : 'bg-slate-200 dark:bg-slate-800')}>{n === 0 ? (isAr ? 'جملة' : 'Sentence') : n === 1 ? (isAr ? 'كلمة' : '1 word') : n === 2 ? (isAr ? 'كلمتان' : '2 words') : (isAr ? '3 كلمات' : '3 words')}</button>
+                ))}
+              </div>
+                {!hasWt && (
+                  <div className="text-[10px] font-bold text-amber-500 leading-snug" dir={isAr ? 'rtl' : 'ltr'}>{isAr ? '⚠ «كلمة/كلمتان/3 كلمات» تتطلب «🎯 توقيت دقيق» ولم يُطبَّق بعد (افتح ⏱ التوقيت).' : '⚠ Word modes need "🎯 Exact timing", not applied yet (open ⏱ Timing).'}</div>
+                )}
+              </div>
+            )}
 
             <div className="mt-1.5 text-[10px]">
               {showFx && (
@@ -767,8 +905,8 @@ export const VideoPreviewOverlayModal: React.FC<VideoPreviewOverlayModalProps> =
             className={`flex flex-col items-center justify-center order-1 self-stretch -mx-3 sm:-mx-4 -mt-3 sm:-mt-4 px-3 pt-3 pb-2 ${showFx ? 'sticky top-0 z-10' : ''}`}
           >
             <div
-              style={{ maxHeight: showFx ? '38dvh' : '50dvh' }}
-              className={`relative aspect-[9/16] ${showFx ? 'h-[38dvh] max-h-[38dvh]' : 'h-[50dvh] max-h-[50dvh]'} rounded-2xl overflow-hidden border-2 border-slate-700 bg-black shadow-xl group flex items-center justify-center shrink-0`}
+              style={{ aspectRatio: `${asp.w} / ${asp.h}`, maxHeight: big ? (showFx ? '52dvh' : '72dvh') : (showFx ? '38dvh' : '50dvh'), maxWidth: '100%', ...(asp.w > asp.h ? { width: '100%', height: 'auto' } : { height: big ? (showFx ? '52dvh' : '72dvh') : (showFx ? '38dvh' : '50dvh') }) }}
+              className={`relative rounded-2xl overflow-hidden border-2 border-slate-700 bg-black shadow-xl group flex items-center justify-center shrink-0`}
             >
               {/* Canvas Preview */}
               <canvas
@@ -796,6 +934,21 @@ export const VideoPreviewOverlayModal: React.FC<VideoPreviewOverlayModalProps> =
               <div className="absolute bottom-2 right-2 bg-purple-950/80 text-purple-300 text-[9px] font-mono font-bold px-1.5 py-0.5 rounded border border-purple-700/50 pointer-events-none">
                 #{currentSceneIndex + 1}
               </div>
+            </div>
+
+            {/* لغة الترجمة المطبوعة (تبديل فوري؛ «الأصل» وحده = نص الفيديو بلغته بلا ترجمة) */}
+            <div className="w-full max-w-[300px] sm:max-w-[320px] mt-2 flex items-center justify-center gap-1 flex-nowrap">
+              <span className="text-sm shrink-0" title={isAr ? 'لغة الترجمة' : 'Subtitle language'}>🌐</span>
+              {(['ar', 'fr', 'en', 'ta'] as SubLang[]).map((l) => (
+                <button
+                  key={l}
+                  type="button"
+                  onClick={() => toggleSubLang(l)}
+                  className={`flex-1 min-w-0 px-1 py-0.5 rounded-lg text-[11px] font-bold border transition-all active:scale-95 truncate ${subLangs.includes(l) ? 'bg-emerald-600 border-emerald-500 text-white' : 'bg-slate-100 dark:bg-slate-800 border-slate-300 dark:border-slate-700 text-slate-600 dark:text-slate-300'}`}
+                >
+                  {l === 'ar' ? (isAr ? 'الأصل' : 'Orig') : l === 'fr' ? 'FR' : l === 'ta' ? (isAr ? 'عربي' : 'AR') : 'EN'}
+                </button>
+              ))}
             </div>
 
             {/* Controls Bar underneath canvas */}

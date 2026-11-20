@@ -47,7 +47,7 @@ export const AlbumStatusBar: React.FC<AlbumStatusBarProps> = ({
     <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950/70 p-2.5 space-y-2" dir={ar ? 'rtl' : 'ltr'}>
       <div className="flex items-center justify-between gap-2 text-[11px] font-bold">
         <span className="font-mono text-purple-600 dark:text-purple-400 shrink-0">⏱ {durationText}</span>
-        <span className="truncate text-slate-600 dark:text-slate-300">{ar ? `🖼 ${total} مشهد · كل ~${perScene} ث` : `🖼 ${total} scenes · ~${perScene}s each`}</span>
+        <span className="truncate text-slate-600 dark:text-slate-300">{ar ? `🖼 المشاهد: ${total} · كل ~${perScene} ث` : `🖼 ${total} scenes · ~${perScene}s each`}</span>
         <span className={`shrink-0 px-2 py-0.5 rounded-full border text-[10px] ${badgeCls}`}>{badge}</span>
       </div>
 

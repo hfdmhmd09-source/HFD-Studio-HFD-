@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { GoogleGenAI } from '@google/genai';
+import { reqSignal } from './userKeys';
 
 export type Kind = 'text' | 'voice' | 'image' | 'other';
 type Counts = Record<Kind, number> & { rejected: number };
@@ -105,9 +106,17 @@ export function gatedAI(apiKey: string): any {
   const generateContent = async (params: any) => {
     const model = String(params?.model || '');
     if (blockedUntil(apiKey, model)) throw new QuotaBlockedError(quotaMessage(apiKey, model));
+    // إلغاء حقيقي: لا نُطلق طلباً لعميل انقطع، ونقطع الطلب الجاري عند انقطاعه أو عند المهلة (لا استمرار صامت يستهلك الحصة)
+    const rs = reqSignal();
+    if (rs?.aborted) throw Object.assign(new Error('أُلغي الطلب'), { name: 'AbortError' });
+    const own: AbortSignal | undefined = params?.config?.abortSignal;
+    const sigs: AbortSignal[] = [];
+    if (own) sigs.push(own); else sigs.push(AbortSignal.timeout(kindOf(model) === 'text' ? 120000 : 240000));
+    if (rs) sigs.push(rs);
+    const abortSignal = sigs.length > 1 ? (AbortSignal as any).any(sigs) : sigs[0];
     count(apiKey, kindOf(model));
     try {
-      return await models.generateContent(params);
+      return await models.generateContent({ ...params, config: { ...(params?.config || {}), abortSignal } });
     } catch (e: any) {
       if (is429(e)) {
         const ms = parseBlockMs(String(e?.message || e));

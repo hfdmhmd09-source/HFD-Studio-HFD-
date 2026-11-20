@@ -1,0 +1,670 @@
+[متكلمين 4] نفّذ فعلياً (لا تكتفِ بالشرح): طبّق 14 تعديلاً حرفياً بالترتيب. المهمة: تسهيل المتكلمين: اختيار رجل/امرأة/طفل لكل متكلم + تخمين من الاسم، ذاكرة لأدوار Gemini (لا تُطلب مرتين)، وضع «صوتان في طلب واحد» اختياري، وتلميح Cloudflare والعربية. لا تغيّر شيئاً آخر.
+
+=== تعديل 1: services/androidVoiceEngine.ts ===
+النص القديم (حرفياً):
+<<<
+import { parseSpeakers, setActiveSpeakers, assignGem, assignEdge, assignPitch, FORCED, GEM_VOICES, SpkVoice, SpkQuotes } from './speakers';
+>>>
+يُستبدل بـ:
+<<<
+import { parseSpeakers, setActiveSpeakers, assignGem, assignEdge, assignPitch, kindMap, duoEligible, duoWhos, duoChunks, GEM_VOICES, SpkVoice, SpkQuotes } from './speakers';
+import { turnKey, getTurn, putTurn } from './turnCache';
+>>>
+
+=== تعديل 2: services/androidVoiceEngine.ts ===
+النص القديم (حرفياً):
+<<<
+quotes?: SpkQuotes };
+>>>
+يُستبدل بـ:
+<<<
+quotes?: SpkQuotes; duo?: boolean };
+>>>
+
+=== تعديل 3: services/androidVoiceEngine.ts ===
+النص القديم (حرفياً):
+<<<
+    let jobs: Job[] = chunks.map(
+>>>
+يُستبدل بـ:
+<<<
+    let spkGem: Record<string, string> = {};
+    let jobs: Job[] = chunks.map(
+>>>
+
+=== تعديل 4: services/androidVoiceEngine.ts ===
+النص القديم (حرفياً):
+<<<
+      const gm = assignGem(all, chosenVoice, saved, useMain, FORCED);
+      const ed = assignEdge(all, evs, params.edgeVoice, edgeGender, saved, useMain, FORCED);
+>>>
+يُستبدل بـ:
+<<<
+      const { forced, kid } = kindMap(all, saved); // رجل/امرأة/طفل: اختيارك ثم تخمين الاسم
+      const gm = assignGem(all, chosenVoice, saved, useMain, forced);
+      spkGem = gm;
+      const ed = assignEdge(all, evs, params.edgeVoice, edgeGender, saved, useMain, forced);
+>>>
+
+=== تعديل 5: services/androidVoiceEngine.ts ===
+النص القديم (حرفياً):
+<<<
+const pt = assignPitch(all, gOf, saved, useMain);
+>>>
+يُستبدل بـ:
+<<<
+const pt = assignPitch(all, gOf, saved, useMain && gm[all[0]] === chosenVoice, kid);
+>>>
+
+=== تعديل 6: services/androidVoiceEngine.ts ===
+النص القديم (حرفياً):
+<<<
+    let prevWho: string | null = null;
+    for (let i = 0; i < jobs.length; i++) {
+>>>
+يُستبدل بـ:
+<<<
+    // وضع الصوتين (اختياري): متكلمان بطلب Gemini واحد؛ أي فشل غير الحصة يعود تلقائياً للطريقة العادية
+    let duoBufs: AudioBuffer[] | null = null;
+    if (dlgOn && params.speakers?.duo && (params.engine || 'auto') !== 'edge' && !engineState.skipGemini && duoEligible(dlgOn)) {
+      const dw = duoWhos(dlgOn);
+      const dvo = dw.map((w) => (w ? spkGem[w] : chosenVoice) || chosenVoice);
+      const dch = dvo[0] !== dvo[1] ? duoChunks(dlgOn.turns, dw, (s) => this.sanitizeTextForSpeech(s), (s, n) => this.splitTextIntoSmartChunks(s, n)) : [];
+      if (dch.length) {
+        try {
+          duoBufs = [];
+          for (let i = 0; i < dch.length; i++) {
+            if (params.signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+            onProgressStep?.(`توليد الصوتين في طلب واحد (${i + 1} من ${dch.length})...`, 2);
+            const b = await dlgRun(() => this.duoSegment(dch[i], dw.map((_, k) => 'S' + (k + 1)), dvo), i, dch.length);
+            duoBufs.push(cleanTtsTail(b, true));
+          }
+          usedEngines.add('gemini');
+        } catch (e: any) {
+          if (e?.name === 'AbortError' || /429|quota|RESOURCE_EXHAUSTED|exhausted/i.test(String(e?.message || e))) throw e;
+          console.warn('Gemini duo failed, falling back:', e);
+          duoBufs = null;
+          onProgressStep?.('وضع الصوتين غير متاح الآن، ننتقل للطريقة العادية (طلب لكل متكلم)...', 2);
+        }
+        if (duoBufs) duoBufs.forEach((b) => segmentBuffers.push(b));
+      }
+    }
+    let prevWho: string | null = null;
+    for (let i = 0; !duoBufs && i < jobs.length; i++) {
+>>>
+
+=== تعديل 7: services/androidVoiceEngine.ts ===
+النص القديم (حرفياً):
+<<<
+      const rawSegBuf = dlgOn ? await dlgRun(segCall, i, jobs.length) : await segCall();
+>>>
+يُستبدل بـ:
+<<<
+      let rawSegBuf: AudioBuffer | null = null;
+      let ckey = '';
+      if (dlgOn && (params.engine || 'auto') !== 'edge' && !engineState.skipGemini) { // ذاكرة الأدوار: نفس النص والصوت لا يُطلب مرتين
+        try {
+          let sent = this.sanitizeTextForSpeech(jb.text);
+          if (params.transform) sent = params.transform(sent);
+          ckey = turnKey([jb.gem, speed, sent]);
+          const hit = await getTurn(ckey);
+          if (hit) {
+            rawSegBuf = new AudioBuffer({ length: hit.pcm.length, numberOfChannels: 1, sampleRate: hit.sr });
+            rawSegBuf.copyToChannel(hit.pcm as Float32Array<ArrayBuffer>, 0);
+            segEng = 'gemini'; usedEngines.add('gemini');
+            onProgressStep?.(`المقطع ${i + 1} من ${jobs.length} جاهز من الذاكرة (بلا طلب)...`, 2);
+          }
+        } catch { rawSegBuf = null; }
+      }
+      if (!rawSegBuf) {
+        rawSegBuf = dlgOn ? await dlgRun(segCall, i, jobs.length) : await segCall();
+        if (ckey && segEng === 'gemini') void putTurn(ckey, rawSegBuf.getChannelData(0).slice(), rawSegBuf.sampleRate);
+      }
+>>>
+
+=== تعديل 8: services/androidVoiceEngine.ts ===
+النص القديم (حرفياً):
+<<<
+  /** صوت قصير للهوك:
+>>>
+يُستبدل بـ:
+<<<
+  /** وضع الصوتين: متكلمان في نص واحد وطلب واحد (generateContent متعدد المتكلمين) */
+  private async duoSegment(text: string, labels: string[], voices: string[]): Promise<AudioBuffer> {
+    const ai = this.getAIClient();
+    const response = await ai.models.generateContent({
+      model: 'gemini-3.8-flash-lite-tts',
+      contents: [{ parts: [{ text }] }],
+      config: {
+        responseModalities: [Modality.AUDIO],
+        speechConfig: { multiSpeakerVoiceConfig: { speakerVoiceConfigs: labels.map((l, i) => ({ speaker: l, voiceConfig: { prebuiltVoiceConfig: { voiceName: voices[i] } } })) } }
+      }
+    });
+    const b64 = response.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
+    if (!b64) throw new Error('Gemini لم يُرجع صوتاً');
+    const AudioCtxClass = (window as any).AudioContext || (window as any).webkitAudioContext;
+    const ctx = new AudioCtxClass({ sampleRate: 24000 });
+    try { return await decodeRawPcmToAudioBuffer(decodeBase64ToArrayBuffer(b64), ctx, 24000, 1); } finally { ctx.close().catch(() => {}); }
+  }
+
+  /** صوت قصير للهوك:
+>>>
+
+=== تعديل 9: App.tsx ===
+النص القديم (حرفياً):
+<<<
+import { readSpkMode, readSpkVoices, readSpkQuotes, parseSpeakers, syncActiveSpeakers, countTurnRequests } from './services/speakers';
+>>>
+يُستبدل بـ:
+<<<
+import { readSpkMode, readSpkVoices, readSpkQuotes, readSpkDuo, duoEligible, parseSpeakers, syncActiveSpeakers, countTurnRequests } from './services/speakers';
+>>>
+
+=== تعديل 10: App.tsx ===
+النص القديم (حرفياً):
+<<<
+        const n = pk.active ? countTurnRequests(pk) : 0;
+>>>
+يُستبدل بـ:
+<<<
+        const dz = readSpkDuo() && duoEligible(pk);
+        const n = pk.active ? countTurnRequests(pk, dz) : 0;
+>>>
+
+=== تعديل 11: App.tsx ===
+النص القديم (حرفياً):
+<<<
+سيستهلك ≈ ${n} طلب صوت من حصة Gemini (طلب لكل تبديل متكلم). إن كانت
+>>>
+يُستبدل بـ:
+<<<
+سيستهلك حتى ≈ ${n} طلب صوت من حصة Gemini (${dz ? 'صوتان في طلب واحد' : 'طلب لكل تبديل متكلم'}؛ ما سبق توليده بنفس النص والصوت يُعاد من الذاكرة بلا طلب). إن كانت
+>>>
+
+=== تعديل 12: App.tsx ===
+النص القديم (حرفياً):
+<<<
+`Multi-speaker dialogue: ≈ ${n} Gemini voice requests (one per speaker change).
+>>>
+يُستبدل بـ:
+<<<
+`Multi-speaker dialogue: up to ≈ ${n} Gemini voice requests (${dz ? 'two voices per request' : 'one per speaker change'}; already-generated turns are reused).
+>>>
+
+=== تعديل 13: App.tsx ===
+النص القديم (حرفياً):
+<<<
+quotes: readSpkQuotes() },
+>>>
+يُستبدل بـ:
+<<<
+quotes: readSpkQuotes(), duo: readSpkDuo() },
+>>>
+
+=== تعديل 14: App.tsx ===
+النص القديم (حرفياً):
+<<<
+<SpeakersPanel text={inputText} engine={voiceEngine}
+>>>
+يُستبدل بـ:
+<<<
+<SpeakersPanel text={inputText} server={ttsServer} engine={voiceEngine}
+>>>
+
+=== استبدال كامل: services/turnCache.ts ===
+<<<
+// HFD Studio - ذاكرة مؤقتة لأدوار الحوار (Gemini): ما وُلِّد سابقاً بنفس النص والصوت يُعاد بلا طلب جديد.
+// كل الدوال آمنة: أي فشل في التخزين يعني «لا ذاكرة» فقط ولا يوقف التوليد.
+const DB = 'HFD_TurnCache', ST = 'a', MAX = 40, TTL = 3 * 864e5, MAX_SAMPLES = 24000 * 100;
+interface Rec { k: string; t: number; sr: number; pcm: Float32Array }
+
+export function turnKey(parts: (string | number | undefined)[]): string {
+  const s = parts.map((x) => String(x ?? '')).join('\u0001');
+  let a = 0x811c9dc5, b = 0x1b873593;
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    a = Math.imul(a ^ c, 16777619) >>> 0;
+    b = Math.imul(b + c, 2246822519) >>> 0;
+  }
+  return 'tc1|' + a.toString(36) + b.toString(36) + '|' + s.length;
+}
+
+function open(): Promise<IDBDatabase | null> {
+  return new Promise((res) => {
+    try {
+      const r = indexedDB.open(DB, 1);
+      r.onupgradeneeded = () => { const st = r.result.createObjectStore(ST, { keyPath: 'k' }); st.createIndex('t', 't'); };
+      r.onsuccess = () => res(r.result);
+      r.onerror = () => res(null);
+      r.onblocked = () => res(null);
+    } catch { res(null); }
+  });
+}
+const done = (tx: IDBTransaction) => new Promise<void>((res) => { tx.oncomplete = () => res(); tx.onerror = () => res(); tx.onabort = () => res(); });
+
+export async function getTurn(key: string): Promise<{ pcm: Float32Array; sr: number } | null> {
+  const db = await open();
+  if (!db) return null;
+  try {
+    const rec = await new Promise<Rec | undefined>((res) => {
+      const rq = db.transaction(ST, 'readonly').objectStore(ST).get(key);
+      rq.onsuccess = () => res(rq.result as Rec | undefined);
+      rq.onerror = () => res(undefined);
+    });
+    if (!rec || !rec.pcm || !rec.pcm.length) return null;
+    if (Date.now() - rec.t > TTL) { db.transaction(ST, 'readwrite').objectStore(ST).delete(key); return null; }
+    return { pcm: rec.pcm, sr: rec.sr || 24000 };
+  } catch { return null; } finally { db.close(); }
+}
+
+export async function putTurn(key: string, pcm: Float32Array, sr: number): Promise<void> {
+  if (!pcm.length || pcm.length > MAX_SAMPLES) return;
+  const db = await open();
+  if (!db) return;
+  try {
+    const tx = db.transaction(ST, 'readwrite');
+    const st = tx.objectStore(ST);
+    st.put({ k: key, t: Date.now(), sr, pcm } as Rec);
+    const cq = st.count();
+    cq.onsuccess = () => {
+      let extra = (cq.result as number) - MAX;
+      if (extra <= 0) return;
+      const cur = st.index('t').openKeyCursor();
+      cur.onsuccess = () => { const c = cur.result; if (c && extra-- > 0) { st.delete(c.primaryKey); c.continue(); } };
+    };
+    await done(tx);
+  } catch { /* ignore */ } finally { db.close(); }
+}
+
+>>>
+
+=== استبدال كامل: services/speakers.ts ===
+<<<
+// HFD Studio - حوار متعدد المتكلمين: تحليل «الاسم: الكلام» أو «[الاسم] الكلام» وتوزيع الأصوات.
+// الوضع الافتراضي «off» لا يغيّر أي شيء. لا طلبات شبكة هنا (دوال نقية + حفظ محلي).
+export type SpkMode = 'off' | 'auto' | 'manual';
+export type SpkKind = 'm' | 'f' | 'c'; // رجل / امرأة / طفل
+export interface SpkVoice { gem?: string; edge?: string; pitch?: number; kind?: SpkKind } // pitch: أنصاف نغمة (undefined = تلقائي)
+export interface SpkQuotes { ayah: boolean; hadith: boolean }
+export interface Turn { who: string; text: string } // who فارغ = الراوي (الصوت الأساسي)
+export interface Parsed { active: boolean; turns: Turn[]; names: string[]; virt: string[]; plain: string; strip: string[] }
+export const AYAH = 'آية', HADITH = 'حديث'; // متكلمان افتراضيان للاقتباس داخل السطر
+
+const K_MODE = 'hfd_spk_mode', K_VOICES = 'hfd_spk_voices', K_QUOTES = 'hfd_spk_quotes';
+export const readSpkQuotes = (): SpkQuotes => {
+  try { const r = JSON.parse(localStorage.getItem(K_QUOTES) || '{}'); return { ayah: !!r?.ayah, hadith: !!r?.hadith }; } catch { return { ayah: false, hadith: false }; }
+};
+export const saveSpkQuotes = (q: SpkQuotes) => { try { localStorage.setItem(K_QUOTES, JSON.stringify(q)); } catch { /* ignore */ } };
+export const readSpkMode = (): SpkMode => {
+  try { const v = localStorage.getItem(K_MODE); return v === 'auto' || v === 'manual' ? v : 'off'; } catch { return 'off'; }
+};
+export const readSpkDuo = (): boolean => { try { return localStorage.getItem('hfd_spk_duo') === '1'; } catch { return false; } };
+export const saveSpkDuo = (b: boolean) => { try { localStorage.setItem('hfd_spk_duo', b ? '1' : '0'); } catch { /* ignore */ } };
+export const saveSpkMode = (m: SpkMode) => { try { localStorage.setItem(K_MODE, m); } catch { /* ignore */ } };
+export const readSpkVoices = (): Record<string, SpkVoice> => {
+  try { const r = JSON.parse(localStorage.getItem(K_VOICES) || '{}'); return r && typeof r === 'object' && !Array.isArray(r) ? r : {}; } catch { return {}; }
+};
+export const saveSpkVoices = (v: Record<string, SpkVoice>) => { try { localStorage.setItem(K_VOICES, JSON.stringify(v)); } catch { /* ignore */ } };
+
+export const normName = (s: string) => s.replace(/[ً-ٰٟـ]/g, '').replace(/\s+/g, ' ').trim().toLowerCase();
+const RESERVED = ['اللهجة', 'نوع اللهجة', 'المشاعر', 'نوع المشاعر', 'الحضور', 'نوع الحضور', 'الصوت', 'نوع الصوت', 'النبرة', 'نوع النبرة', 'تعليمات', 'النص', 'ملاحظة', 'ملاحظات', 'الحالة الشعورية', 'عنوان', 'style', 'note', 'notes', 'tone', 'mood', 'dialect', 'emotion', 'title', 'http', 'https'];
+const NARRATOR = /^(?:ال)?(?:راوي|راوية|معلق)$|^narrat(?:or|eur|rice)$|^voix off$|^voice[ -]?over$/i;
+// مجموعة 1 = اسم بين [ ]، مجموعة 2 = اسم قبل النقطتين، مجموعة 3 = بقية السطر
+const LINE = /^[ \t]*(?:[-–—•*][ \t]*)?(?:\[([^\[\]\n]{1,24})\][ \t]*[:：]?|([\p{L}][\p{L}\p{M}\p{N}._'’ -]{0,23}?)[ \t]*[:：])[ \t]*(.*)$/u;
+const SAID = /^(?:و|ف)?(?:قال|قالت|يقول|تقول|said|says)(?:\s|$)/i; // «قال الله تعالى:» ليست متكلماً
+const okName = (n: string) => !!n && n.split(/\s+/).length <= 3 && !RESERVED.includes(normName(n)) && !SAID.test(normName(n));
+
+const EMPTY: Parsed = { active: false, turns: [], names: [], virt: [], plain: '', strip: [] };
+
+// يفصل ﴿آية﴾ و«حديث» داخل السطر إلى متكلمين افتراضيين (إن فُعّل كلٌّ منهما)، وما عداهما يبقى لصاحبه
+function splitQuotes(turns: Turn[], q: SpkQuotes): Turn[] {
+  if (!q.ayah && !q.hadith) return turns;
+  const out: Turn[] = [];
+  const push = (who: string, t: string) => {
+    if (!t.trim()) return;
+    const last = out[out.length - 1];
+    if (last && last.who === who) last.text += ' ' + t; else out.push({ who, text: t });
+  };
+  const RE = /﴿([^﴿﴾]*)﴾|«([^«»]*)»/g;
+  for (const tr of turns) {
+    let pos = 0, m: RegExpExecArray | null;
+    RE.lastIndex = 0;
+    while ((m = RE.exec(tr.text))) {
+      const isA = m[1] !== undefined;
+      if (isA ? !q.ayah : !q.hadith) continue; // نوع غير مفعّل: يبقى كلاماً عادياً
+      push(tr.who, tr.text.slice(pos, m.index));
+      push(isA ? AYAH : HADITH, (isA ? m[1] : m[2]).trim());
+      pos = m.index + m[0].length;
+    }
+    push(tr.who, tr.text.slice(pos));
+  }
+  return out;
+}
+
+export function parseSpeakers(text: string, mode: SpkMode, quotes: SpkQuotes = readSpkQuotes()): Parsed {
+  if (!text || (mode === 'off' && !quotes.ayah && !quotes.hadith)) return EMPTY;
+  const lines = text.split('\n');
+  type C = { key: string; disp: string; rest: string; br: boolean };
+  const cand: (C | null)[] = lines.map((ln) => {
+    const m = LINE.exec(ln);
+    if (!m) return null;
+    const br = m[1] !== undefined;
+    const disp = (br ? m[1] : m[2]).trim();
+    const rest = (m[3] || '').trim();
+    if (!okName(disp)) return null;
+    if (!br && rest.startsWith('//')) return null; // رابط وليس اسماً
+    if (br && !rest) return null; // [موسيقى] وحدها توجيه وليست متكلماً
+    return { key: normName(disp), disp, rest, br };
+  });
+  const cnt = new Map<string, { n: number; colon: number }>();
+  cand.forEach((c) => { if (c) { const o = cnt.get(c.key) || { n: 0, colon: 0 }; o.n++; if (!c.br) o.colon++; cnt.set(c.key, o); } });
+  const elig = new Set<string>();
+  cnt.forEach((o, k) => { if (o.n >= (NARRATOR.test(k) || (o.colon > 0 && mode === 'manual') ? 1 : 2)) elig.add(k); });
+  const real = Array.from(elig).filter((k) => !NARRATOR.test(k));
+  const noDlg = mode === 'off' || !real.length || (mode === 'auto' && elig.size < 2);
+  if (noDlg) {
+    // بلا حوار: النص كله للراوي، والاقتباسات فقط (إن فُعّلت) لها صوتها
+    const tq = splitQuotes([{ who: '', text }], quotes);
+    const vq = [AYAH, HADITH].filter((n) => tq.some((t) => t.who === n));
+    return vq.length ? { active: true, turns: tq, names: [], virt: vq, plain: text, strip: [] } : EMPTY;
+  }
+  // بعد التأكد من وجود حوار: كل «اسم: كلام» (حتى لو ورد مرة واحدة) متكلم أيضاً
+  cnt.forEach((o, k) => { if (o.colon > 0) elig.add(k); });
+
+  const turns: Turn[] = [];
+  const names: string[] = [];
+  const push = (who: string, t: string) => {
+    if (!t.trim()) return;
+    const last = turns[turns.length - 1];
+    if (last && last.who === who) last.text += '\n' + t; else turns.push({ who, text: t });
+  };
+  let cur = '';
+  lines.forEach((ln, i) => {
+    const c = cand[i];
+    if (!ln.trim()) { cur = ''; return; } // سطر فارغ ينهي كلام المتكلم
+    if (c && elig.has(c.key)) {
+      const nar = NARRATOR.test(c.key);
+      cur = nar ? '' : (names.find((n) => normName(n) === c.key) || c.disp);
+      if (!nar && !names.includes(cur)) names.push(cur);
+      push(cur, c.rest);
+    } else push(cur, ln);
+  });
+  const plain = lines.map((ln, i) => { const c = cand[i]; return c && elig.has(c.key) ? c.rest : ln; }).join('\n');
+  const tq = splitQuotes(turns, quotes);
+  const virt = [AYAH, HADITH].filter((n) => tq.some((t) => t.who === n));
+  return { active: tq.some((t) => t.who), turns: tq, names, virt, plain, strip: Array.from(elig) };
+}
+
+// ---- مجموعة المتكلمين الفعّالة: تُزال عناوينهم من الترجمة والتوقيت والتصدير (cueStrip) ----
+let ACTIVE: Set<string> = new Set();
+export const setActiveSpeakers = (keys: string[]) => { ACTIVE = new Set(keys); };
+export const syncActiveSpeakers = (text: string): Parsed => {
+  const p = parseSpeakers(text, readSpkMode());
+  setActiveSpeakers(p.active ? p.strip : []);
+  return p;
+};
+const STRIP = /^[ \t]*(?:[-–—•*][ \t]*)?(?:\[([^\[\]\n]{1,24})\][ \t]*[:：]?|([\p{L}][\p{L}\p{M}\p{N}._'’ -]{0,23}?)[ \t]*[:：])[ \t]*/gmu;
+export function stripSpeakerLabels(t: string): string {
+  if (!ACTIVE.size || !t) return t;
+  return t.replace(STRIP, (m, a, b) => (ACTIVE.has(normName(a ?? b ?? '')) ? '' : m));
+}
+
+// ---- توزيع الأصوات ----
+export const GEM_VOICES: { id: string; f: boolean }[] = [
+  { id: 'Charon', f: false }, { id: 'Fenrir', f: false }, { id: 'Orus', f: false }, { id: 'Puck', f: false }, { id: 'Enceladus', f: false },
+  { id: 'Kore', f: true }, { id: 'Aoede', f: true }, { id: 'Leda', f: true }, { id: 'Zephyr', f: true }, { id: 'Gacrux', f: true }
+];
+const isF = (l: string) => /امرأة|طفلة/.test(l);
+
+/** صوت Gemini لكل متكلم: اليدوي المحفوظ أولاً، وإلا بالتناوب رجل/امرأة بعيداً عن صوت الراوي */
+export function assignGem(names: string[], main: string, saved: Record<string, SpkVoice>, useMain = false, forced: Record<string, 'm' | 'f'> = {}): Record<string, string> {
+  const mainF = !!GEM_VOICES.find((v) => v.id === main)?.f;
+  const pool = (f: boolean) => GEM_VOICES.filter((v) => v.f === f && v.id !== main).map((v) => v.id);
+  const idx = { f: 0, m: 0 };
+  const out: Record<string, string> = {};
+  names.forEach((n, i) => {
+    const s = saved[normName(n)]?.gem;
+    if (s && GEM_VOICES.some((v) => v.id === s)) { out[n] = s; return; }
+    if (useMain && i === 0 && (!forced[n] || (forced[n] === 'f') === mainF)) { out[n] = main; return; } // بلا راوٍ: أول متكلم بصوتك الأساسي (ما لم يُطلب نوع آخر)
+    const k = names.slice(useMain ? 1 : 0, i).filter((x) => !forced[x]).length; // الافتراضيون (آية/حديث) لا يُدخَلون في التناوب
+    const wantF = forced[n] ? forced[n] === 'f' : k % 2 === 0 ? !mainF : mainF;
+    const p = pool(wantF);
+    out[n] = p[(wantF ? idx.f++ : idx.m++) % p.length];
+  });
+  return out;
+}
+
+/** صوت Edge لكل متكلم من قائمة اللغة؛ القائمة الفارغة تُبقي الجنس فقط (الخادم يختار الافتراضي) */
+export function assignEdge(names: string[], list: { id: string; label: string }[], mainVoice: string | undefined, mainG: 'm' | 'f', saved: Record<string, SpkVoice>, useMain = false, forced: Record<string, 'm' | 'f'> = {}): Record<string, { voice?: string; gender: 'm' | 'f' }> {
+  const pool = (f: boolean) => list.filter((v) => isF(v.label) === f && v.id !== mainVoice).map((v) => v.id);
+  const idx = { f: 0, m: 0 };
+  const out: Record<string, { voice?: string; gender: 'm' | 'f' }> = {};
+  names.forEach((n, i) => {
+    const s = saved[normName(n)]?.edge;
+    const sv = s && list.find((v) => v.id === s);
+    if (sv) { out[n] = { voice: sv.id, gender: isF(sv.label) ? 'f' : 'm' }; return; }
+    if (useMain && i === 0 && (!forced[n] || forced[n] === mainG)) { out[n] = { voice: mainVoice, gender: mainG }; return; }
+    const k = names.slice(useMain ? 1 : 0, i).filter((x) => !forced[x]).length;
+    const wantF = forced[n] ? forced[n] === 'f' : k % 2 === 0 ? mainG !== 'f' : mainG === 'f';
+    const p = pool(wantF);
+    out[n] = { voice: p.length ? p[(wantF ? idx.f++ : idx.m++) % p.length] : undefined, gender: wantF ? 'f' : 'm' };
+  });
+  return out;
+}
+
+/** تقدير طلبات Gemini: طلب لكل مقطع متكلم (≤4500 حرف) */
+export const countTurnRequests = (p: Parsed, duo = false): number =>
+  duo && duoEligible(p) ? Math.max(1, Math.ceil(p.turns.reduce((s, t) => s + t.text.length + 6, 0) / 4300))
+    : p.turns.reduce((s, t) => s + Math.max(1, Math.ceil(t.text.length / 4500)), 0);
+
+// ---- تخمين نوع المتكلم من اسمه (سجلات عامة؛ غير المعروف يبقى «تلقائي» فيتناوب رجل/امرأة) ----
+const nz = (x: string) => normName(x).replace(/[أإآ]/g, 'ا').replace(/ى/g, 'ي');
+const WORDS: Record<SpkKind, string[]> = {
+  c: ['طفل', 'طفلة', 'صغير', 'صغيرة', 'kid', 'child', 'enfant', 'petit', 'petite'],
+  f: ['سارة', 'سارا', 'فاطمة', 'عائشة', 'مريم', 'زينب', 'خديجة', 'ليلى', 'هدى', 'سلمى', 'نور', 'هند', 'امل', 'منى', 'رنا', 'دعاء', 'سعاد', 'امينة', 'اسماء', 'حنان', 'ريم', 'لينا', 'سمية', 'ياسمين', 'دانا', 'جنى', 'وفاء', 'هبة', 'ايمان', 'ام', 'امي', 'بنت', 'اخت', 'جدة', 'والدة', 'ماما', 'زوجة', 'عمة', 'خالة', 'امراة', 'معلمة', 'طالبة', 'استاذة', 'ممرضة', 'طبيبة',
+    'sara', 'sarah', 'anna', 'ann', 'marie', 'maria', 'emma', 'julie', 'sophie', 'fatima', 'laila', 'layla', 'lea', 'lisa', 'mary', 'alice', 'claire', 'nadia', 'amina', 'mother', 'mere', 'maman', 'woman', 'femme', 'girl', 'fille', 'she'],
+  m: ['احمد', 'محمد', 'علي', 'عمر', 'خالد', 'يوسف', 'ابراهيم', 'عثمان', 'حسن', 'حسين', 'كريم', 'سامي', 'ياسين', 'مصطفى', 'عبدالله', 'رجل', 'اب', 'ابي', 'اخ', 'جد', 'والد', 'بابا', 'معلم', 'طالب', 'استاذ', 'شيخ', 'عم', 'خال', 'زوج', 'ابن', 'ولد', 'فتى', 'طبيب', 'ممرض',
+    'john', 'ahmed', 'ali', 'omar', 'pierre', 'paul', 'jean', 'louis', 'karim', 'bob', 'tom', 'peter', 'mohamed', 'mohammed', 'father', 'pere', 'papa', 'man', 'homme', 'boy', 'garcon', 'he']
+};
+/** نوع المتكلم من أول كلمة أو الاسم كاملاً؛ undefined = غير معروف */
+export function guessKind(name: string): SpkKind | undefined {
+  const full = nz(name).replace(/^(?:ال)(?=.{3,})/, '');
+  const first = full.split(' ')[0];
+  const order: SpkKind[] = ['c', 'f', 'm'];
+  if (full.split(' ').some((w) => WORDS.c.includes(w))) return 'c';
+  for (const k of order) if (WORDS[k].includes(full) || WORDS[k].includes(first)) return k;
+  if (/^[ء-ي]{3,}ة$/.test(first)) return 'f'; // مؤنث عربي بتاء مربوطة
+  return undefined;
+}
+/** النوع الفعلي لكل متكلم: اختيار المستخدم، وإلا الافتراضيان (آية/حديث رجل)، وإلا التخمين. الطفل = صوت امرأة + طبقة أعلى */
+export function kindMap(names: string[], saved: Record<string, SpkVoice>): { forced: Record<string, 'm' | 'f'>; kid: Record<string, boolean> } {
+  const forced: Record<string, 'm' | 'f'> = {}, kid: Record<string, boolean> = {};
+  names.forEach((n) => {
+    const k: SpkKind | undefined = saved[normName(n)]?.kind || (FORCED[n] ? FORCED[n] : guessKind(n));
+    if (k === 'c') { forced[n] = 'f'; kid[n] = true; } else if (k === 'm' || k === 'f') forced[n] = k;
+  });
+  return { forced, kid };
+}
+
+// ---- وضع الصوتين في طلب واحد (Gemini): ممكن فقط إن كان في النص متكلمان بالضبط (الراوي يُحسب متكلماً) ----
+export const duoWhos = (p: Parsed): string[] => { const o: string[] = []; p.turns.forEach((t) => { if (!o.includes(t.who)) o.push(t.who); }); return o; };
+export const duoEligible = (p: Parsed): boolean => p.active && duoWhos(p).length === 2;
+/** يجمع الأدوار في نصوص «S1: ... S2: ...» لا تتجاوز max حرفاً (الدور الطويل يُقسَّم) */
+export function duoChunks(turns: Turn[], whos: string[], clean: (s: string) => string, split: (s: string, n: number) => string[], max = 4500): string[] {
+  const out: string[] = [];
+  let cur = '';
+  for (const t of turns) {
+    const c = clean(t.text).replace(/\s*\n\s*/g, ' ').trim();
+    if (!c) continue;
+    const lab = 'S' + (whos.indexOf(t.who) + 1) + ': ';
+    for (const part of split(c, max - 8)) {
+      const line = lab + part + '\n';
+      if (cur && cur.length + line.length > max) { out.push(cur.trim()); cur = ''; }
+      cur += line;
+    }
+  }
+  if (cur.trim()) out.push(cur.trim());
+  return out;
+}
+
+/** الافتراضيان: صوت رجل (الآية أعمق) */
+export const FORCED: Record<string, 'm' | 'f'> = { [AYAH]: 'm', [HADITH]: 'm' };
+/** طبقة كل متكلم بأنصاف النغمة: المحفوظ أولاً، وإلا تلقائياً (امرأة أحدّ، رجل أعمق، الآية أعمق، والراوي/أول متكلم بلا راوٍ بلا تغيير) */
+export function assignPitch(names: string[], genderOf: Record<string, 'm' | 'f'>, saved: Record<string, SpkVoice>, useMain = false, kid: Record<string, boolean> = {}): Record<string, number> {
+  const out: Record<string, number> = {};
+  names.forEach((n, i) => {
+    const s = saved[normName(n)]?.pitch;
+    if (typeof s === 'number' && isFinite(s)) { out[n] = Math.max(-6, Math.min(6, s)); return; }
+    if (useMain && i === 0) { out[n] = 0; return; }
+    out[n] = kid[n] ? 4 : n === AYAH ? -3 : n === HADITH ? -1.5 : genderOf[n] === 'f' ? 2 : -2;
+  });
+  return out;
+}
+
+>>>
+
+=== استبدال كامل: components/SpeakersPanel.tsx ===
+<<<
+import React, { useEffect, useMemo, useState } from 'react';
+import type { VoiceEngineMode } from './VoiceEnginePlus';
+import { SpkMode, SpkVoice, SpkQuotes, readSpkMode, saveSpkMode, readSpkVoices, saveSpkVoices, readSpkQuotes, saveSpkQuotes, readSpkDuo, saveSpkDuo, duoEligible, guessKind, SpkKind, parseSpeakers, syncActiveSpeakers, normName, GEM_VOICES, AYAH } from '../services/speakers';
+
+interface Props { text: string; engine: VoiceEngineMode; target: string; ar: boolean; isDarkMode: boolean; server?: string }
+
+const PITCHES: [string, string, string][] = [
+  ['', 'الطبقة: تلقائي', 'Pitch: auto'], ['-4', 'أعمق جداً', 'Much lower'], ['-2', 'أعمق', 'Lower'],
+  ['0', 'عادي', 'Normal'], ['2', 'أحدّ', 'Higher'], ['4', 'أحدّ جداً', 'Much higher']
+];
+
+// حوار متعدد المتكلمين + تمييز الآية والحديث: صوت وطبقة مستقلان لكل اسم
+export const SpeakersPanel = ({ text, engine, target, ar, isDarkMode, server }: Props) => {
+  // كل الهوكس قبل أي return مبكر
+  const [mode, setMode] = useState<SpkMode>(readSpkMode);
+  const [quotes, setQuotes] = useState<SpkQuotes>(readSpkQuotes);
+  const [saved, setSaved] = useState<Record<string, SpkVoice>>(readSpkVoices);
+  const [duo, setDuo] = useState<boolean>(readSpkDuo);
+  const [adv, setAdv] = useState(false);
+  const [edgeList, setEdgeList] = useState<{ id: string; label: string }[]>([]);
+  const p = useMemo(() => parseSpeakers(text, mode, quotes), [text, mode, quotes]);
+  const useGem = engine !== 'edge';
+
+  useEffect(() => {
+    if (useGem || !p.active) return;
+    let dead = false;
+    fetch('/api/tts-edge-voices?target=' + encodeURIComponent(target || 'ar_standard'))
+      .then((r) => r.json())
+      .then((j) => { if (!dead && Array.isArray(j)) setEdgeList(j); })
+      .catch(() => { /* القائمة اختيارية */ });
+    return () => { dead = true; };
+  }, [useGem, p.active, target]);
+
+  const toggleDuo = () => { saveSpkDuo(!duo); setDuo(!duo); };
+  const setKind = (name: string, k: SpkKind | '') => patch(name, (c) => { if (k) c.kind = k; else delete c.kind; });
+  const change = (m: SpkMode) => { saveSpkMode(m); setMode(m); syncActiveSpeakers(text); };
+  const toggleQ = (k: keyof SpkQuotes) => { const q = { ...quotes, [k]: !quotes[k] }; saveSpkQuotes(q); setQuotes(q); syncActiveSpeakers(text); };
+  const patch = (name: string, fn: (c: SpkVoice) => void) => {
+    const k = normName(name);
+    const cur = { ...(saved[k] || {}) };
+    fn(cur);
+    const next = { ...saved, [k]: cur };
+    setSaved(next); saveSpkVoices(next);
+  };
+  const setVoice = (name: string, v: string) => patch(name, (c) => { const f = useGem ? 'gem' : 'edge'; if (v) c[f] = v; else delete c[f]; });
+  const setPitch = (name: string, v: string) => patch(name, (c) => { if (v === '') delete c.pitch; else c.pitch = Number(v); });
+
+  const box = isDarkMode ? 'bg-slate-950 border-slate-800' : 'bg-slate-50/70 border-slate-100';
+  const field = `min-w-0 flex-1 rounded-xl border px-2 py-1.5 text-xs font-bold ${isDarkMode ? 'bg-slate-900 border-slate-700 text-slate-100' : 'bg-white border-slate-200 text-slate-800'}`;
+  const modes: [SpkMode, string][] = [['off', ar ? 'كما هو' : 'Off'], ['auto', ar ? 'تلقائي' : 'Auto'], ['manual', ar ? 'يدوي' : 'Manual']];
+  const hint = mode === 'off'
+    ? (ar ? 'النص يُقرأ بصوت واحد كالمعتاد.' : 'Text is read with one voice as usual.')
+    : mode === 'auto'
+      ? (ar ? 'يكتشف الأسماء تلقائياً (كل اسم مرتين على الأقل). للحوار القصير استعمل «يدوي».' : 'Detects names automatically (each at least twice). Use Manual for short dialogues.')
+      : (ar ? 'كل «اسم: كلام» في بداية سطر يُعدّ متكلماً.' : 'Every "Name: text" at a line start is a speaker.');
+  const qBtn = (on: boolean) => `py-2 rounded-xl text-xs font-black active:scale-95 ${on ? 'bg-emerald-600 text-white' : isDarkMode ? 'bg-slate-900 text-slate-300' : 'bg-white text-slate-600 border border-slate-200'}`;
+  const rows = [...p.names, ...p.virt];
+
+  return (
+    <div className={`rounded-2xl border p-2.5 space-y-2 ${box}`} dir={ar ? 'rtl' : 'ltr'}>
+      <div className="text-[11px] font-extrabold opacity-70">{ar ? '👥 حوار متعدد المتكلمين' : '👥 Multi-speaker dialogue'}</div>
+      <div className="grid grid-cols-3 gap-1.5">
+        {modes.map(([k, label]) => (
+          <button key={k} type="button" onClick={() => change(k)} className={`py-2 rounded-xl text-xs font-black active:scale-95 ${mode === k ? 'bg-indigo-600 text-white' : isDarkMode ? 'bg-slate-900 text-slate-300' : 'bg-white text-slate-600 border border-slate-200'}`}>
+            {label}
+          </button>
+        ))}
+      </div>
+      <div className="text-[10px] opacity-70 leading-relaxed">{hint}</div>
+
+      <div className="grid grid-cols-2 gap-1.5">
+        <button type="button" onClick={() => toggleQ('ayah')} className={qBtn(quotes.ayah)}>{ar ? '📖 صوت للآية ﴿ ﴾' : '📖 Ayah voice ﴿ ﴾'}</button>
+        <button type="button" onClick={() => toggleQ('hadith')} className={qBtn(quotes.hadith)}>{ar ? '🕌 صوت للحديث « »' : '🕌 Hadith voice « »'}</button>
+      </div>
+      {(quotes.ayah || quotes.hadith) && (
+        <div className="text-[10px] opacity-70 leading-relaxed">{ar ? 'ما بين ﴿ ﴾ أو « » داخل أي سطر يُقرأ بصوت مختلف ثم يعود الراوي. التمييز بالصوت والطبقة فقط وليس تلاوة بأحكام التجويد.' : 'Text inside ﴿ ﴾ or « » gets its own voice, then the narrator returns. Voice and pitch only, not Tajweed recitation.'}</div>
+      )}
+
+      {engine === 'edge' && server === 'cloudflare' && /^ar_/.test(target || '') && (
+        <div className="text-[10px] font-bold text-amber-500 leading-relaxed">{ar ? 'خادم Cloudflare لا يدعم العربية. اضغط زر الخادم المجاني (▾) واختر «تلقائي» أو Google.' : 'Cloudflare does not support Arabic. Tap the free-server button (▾) and choose Auto or Google.'}</div>
+      )}
+      {mode !== 'off' && p.names.length === 0 && (
+        <div className="text-[10px] font-bold text-amber-500">
+          {ar ? 'لم يُكتشف حوار في النص الحالي. مثال: «أحمد: مرحباً» ثم «سارة: أهلاً».' : 'No dialogue found in the current text. Example: "Ann: Hello" then "Bob: Hi".'}
+        </div>
+      )}
+
+      {p.active && (
+        <div className="space-y-2">
+          {p.names.length > 0 && (
+            <div className="text-[10px] font-bold text-emerald-500">
+              {ar ? `اكتُشف ${p.names.length} متكلمين. الأسطر بلا اسم = الراوي، وسطر فارغ ينهي كلام المتكلم.` : `${p.names.length} speakers found. Unlabeled lines = narrator; a blank line ends a turn.`}
+            </div>
+          )}
+          {rows.map((n) => {
+            const cur = saved[normName(n)] || {};
+            const isV = n === AYAH || n === 'حديث';
+            const label = n === AYAH ? (ar ? '📖 الآية' : '📖 Ayah') : n === 'حديث' ? (ar ? '🕌 الحديث' : '🕌 Hadith') : n;
+            const g = !isV && !cur.kind ? guessKind(n) : undefined;
+            const KINDS: [SpkKind | '', string, string][] = [['', 'تلقائي', 'Auto'], ['m', 'رجل', 'Man'], ['f', 'امرأة', 'Woman'], ['c', 'طفل', 'Child']];
+            return (
+              <div key={n} className="space-y-1">
+                <div className="text-xs font-bold truncate">{label}{g && <span className="text-[10px] font-normal opacity-60">{' · ' + (ar ? 'يُخمَّن: ' : 'guess: ') + (g === 'm' ? (ar ? 'رجل' : 'man') : g === 'f' ? (ar ? 'امرأة' : 'woman') : (ar ? 'طفل' : 'child'))}</span>}</div>
+                {!isV && (
+                  <div className="grid grid-cols-4 gap-1">
+                    {KINDS.map(([k, a, e]) => <button key={k || 'auto'} type="button" onClick={() => setKind(n, k)} className={qBtn((cur.kind || '') === k)}>{ar ? a : e}</button>)}
+                  </div>
+                )}
+                {adv && (
+                  <div className="grid grid-cols-2 gap-1.5">
+                    <select className={field} value={(useGem ? cur.gem : cur.edge) || ''} onChange={(e) => setVoice(n, e.target.value)}>
+                      <option value="">{ar ? 'الصوت: تلقائي' : 'Voice: auto'}</option>
+                      {useGem
+                        ? GEM_VOICES.map((v) => <option key={v.id} value={v.id}>{v.id} {v.f ? (ar ? '(امرأة)' : '(F)') : (ar ? '(رجل)' : '(M)')}</option>)
+                        : edgeList.map((v) => <option key={v.id} value={v.id}>{v.label}</option>)}
+                    </select>
+                    <select className={field} value={cur.pitch === undefined ? '' : String(cur.pitch)} onChange={(e) => setPitch(n, e.target.value)}>
+                      {PITCHES.map(([v, a, e]) => <option key={v} value={v}>{ar ? a : e}</option>)}
+                    </select>
+                  </div>
+                )}
+              </div>
+            );
+          })}
+          <button type="button" onClick={() => setAdv(!adv)} className={`w-full py-1.5 rounded-xl text-[11px] font-bold active:scale-95 ${isDarkMode ? 'bg-slate-900 text-slate-400' : 'bg-white text-slate-500 border border-slate-200'}`}>
+            {adv ? (ar ? '▲ إخفاء الصوت والطبقة' : '▲ Hide voice & pitch') : (ar ? '⚙ اختيار الصوت والطبقة يدوياً' : '⚙ Pick voice & pitch manually')}
+          </button>
+          {useGem && duoEligible(p) && (
+            <div className="space-y-1">
+              <button type="button" onClick={toggleDuo} className={qBtn(duo)} style={{ width: '100%' }}>{ar ? '🎙 صوتان في طلب واحد (يوفّر الحصة)' : '🎙 Two voices per request (saves quota)'}</button>
+              <div className="text-[10px] opacity-70 leading-relaxed">{ar ? 'تجريبي: الحوار كله (متكلمان فقط) في طلب واحد بدل طلب لكل دور. إن لم يدعمه النموذج نعود تلقائياً للطريقة العادية. لا تُطبَّق الطبقة في هذا الوضع.' : 'Experimental: whole two-speaker dialogue in one request. Falls back automatically if unsupported. Pitch is not applied in this mode.'}</div>
+            </div>
+          )}
+          {useGem && <div className="text-[10px] text-amber-500 font-bold">{ar ? 'Gemini: طلب صوت لكل تبديل متكلم أو اقتباس (قد يستغرق دقائق بسبب حدّ الطلبات)، وسيُسأل عن العدد قبل البدء. للمجاني اختر محرك «مجاني».' : 'Gemini: one request per speaker/quote change (may take minutes due to rate limits); you will be asked first. Pick Free for no quota.'}</div>}
+        </div>
+      )}
+    </div>
+  );
+};
+
+>>>
+
+بعد التطبيق شغّل البناء (build) وأبلغني بسطرين فقط: نجح/فشل + أرقام التعديلات (1–14) التي طبّقتها فعلاً وما تخطيته.

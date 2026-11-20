@@ -68,6 +68,7 @@ interface RowProps {
 }
 export const VoiceSliderRow = (p: RowProps) => {
   const lk = useLocked();
+  const [open, setOpen] = useState(false);
   const th = THEME[p.color];
   const clamp = (v: number) => Number(Math.min(p.max, Math.max(p.min, v)).toFixed(2));
   const cls = p.isDarkMode ? th.dark : th.light;
@@ -75,12 +76,18 @@ export const VoiceSliderRow = (p: RowProps) => {
     <div className="space-y-2">
       <div className="flex items-center gap-2 w-full">
         <StepBtn plus={false} cls={cls} disabled={lk || p.value <= p.min} label={`${p.ar ? 'تقليل' : 'Decrease'} ${p.name}`} onStep={() => p.onSet((v) => clamp(v - p.btnStep))} />
-        <div className={`flex-1 min-w-0 ${lk ? 'opacity-50 pointer-events-none' : ''}`}>
-          <CommitSlider min={p.min} max={p.max} step={p.sliderStep} value={p.value} onCommit={p.onSet} fill={p.fill} track={p.isDarkMode ? '#334155' : '#e2e8f0'} className="w-full" />
-        </div>
+        <button type="button" aria-expanded={open} onClick={() => setOpen((o) => !o)}
+          className={`flex-1 min-w-0 min-h-[44px] rounded-xl border text-sm font-black tabular-nums active:scale-95 ${open ? th.on : chipOff(p.isDarkMode)}`}>
+          {p.fmt(p.value)} <span className="text-[10px] font-bold opacity-70">{open ? '▲' : (p.ar ? 'ضبط دقيق ▼' : 'Fine ▼')}</span>
+        </button>
         <StepBtn plus cls={cls} disabled={lk || p.value >= p.max} label={`${p.ar ? 'زيادة' : 'Increase'} ${p.name}`} onStep={() => p.onSet((v) => clamp(v + p.btnStep))} />
       </div>
-      <div className="flex flex-nowrap items-center gap-1">
+      {open && (
+        <div className={`px-1 ${lk ? 'opacity-50 pointer-events-none' : ''}`}>
+          <CommitSlider min={p.min} max={p.max} step={p.sliderStep} value={p.value} onCommit={p.onSet} fill={p.fill} track={p.isDarkMode ? '#334155' : '#e2e8f0'} className="w-full" />
+        </div>
+      )}
+      <div className={`flex flex-nowrap items-center gap-1 ${open ? '' : 'hidden'}`}>
         {p.chips.map((c) => {
           const on = Math.abs(p.value - c) < 1e-6;
           return (
@@ -205,7 +212,7 @@ export const AdvancedFold = ({ summary, ar, isDarkMode, children }: { summary: s
     <div className="space-y-4">
       <button type="button" onClick={toggle} aria-expanded={open}
         className={`w-full min-h-[44px] rounded-xl border border-dashed px-3 flex items-center justify-between gap-2 text-xs font-bold ${isDarkMode ? 'border-slate-600 text-slate-300' : 'border-slate-300 text-slate-700'}`}>
-        <span className="truncate">⚙️ {ar ? 'خيارات متقدمة (الحماس والعمق)' : 'Advanced (Energy & Depth)'} <span className="font-medium opacity-80 tabular-nums">· {summary}</span></span>
+        <span className="truncate">⚙️ {ar ? 'خيارات متقدمة' : 'Advanced options'} <span className="font-medium opacity-80 tabular-nums">· {summary}</span></span>
         <span aria-hidden>{open ? '▴' : '▾'}</span>
       </button>
       {open && <div className="space-y-4">{children}</div>}

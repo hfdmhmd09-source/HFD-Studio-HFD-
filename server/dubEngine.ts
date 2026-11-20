@@ -1,4 +1,4 @@
-import { getKey } from './userKeys';
+import { getKey, reqSignal } from './userKeys';
 import type { Express, Request, Response } from 'express';
 import { GoogleGenAI } from '@google/genai';
 import { TEXT_MODEL_CHAIN } from '../services/models';
@@ -131,11 +131,9 @@ async function askJson(prompt: string): Promise<any | null> {
   if (!apiKey) return null;
   const ai = gatedAI(apiKey);
   for (const model of TEXT_MODEL_CHAIN.slice(0, 3)) {
+    if (reqSignal()?.aborted) break;
     try {
-      const r: any = await Promise.race([
-        ai.models.generateContent({ model, contents: prompt, config: { responseMimeType: 'application/json', temperature: 0.3 } }),
-        new Promise((_, rej) => setTimeout(() => rej(new Error('timeout')), 60000))
-      ]);
+      const r: any = await ai.models.generateContent({ model, contents: prompt, config: { responseMimeType: 'application/json', temperature: 0.3, abortSignal: AbortSignal.timeout(60000) } });
       const t = String(r?.text || '').trim().replace(/^```json\s*/i, '').replace(/\s*```$/i, '');
       if (t) return JSON.parse(t);
     } catch {}
@@ -144,6 +142,7 @@ async function askJson(prompt: string): Promise<any | null> {
 }
 
 async function translateBatch(rows: { i: number; sec: number; max: number; text: string; prev: string; next: string }[], lang: string, mode: 'normal' | 'shorten' | 'expand', ctx: Ctx): Promise<Record<number, string>> {
+  if (reqSignal()?.aborted) return {}; // المستخدم ألغى: لا نكمل الدفعات
   const prompt = `You are a professional dubbing translator. Translate each spoken line into ${LANGS[lang].name} so that the translated line can be SPOKEN within the same duration as the original.
 Rules:
 - Keep the full meaning faithfully; no additions, no commentary. Names, Quran verses and hadith stay accurate.
@@ -185,7 +184,7 @@ export async function translateSegments(segs: Seg[], lang: string): Promise<Out[
     const worker = async () => {
       while (true) {
         const c = next++;
-        if (c >= chunks.length) return;
+        if (c >= chunks.length || reqSignal()?.aborted) return;
         let got: Record<number, string> = {};
         for (let a = 0; a < 2 && Object.keys(got).length < chunks[c].length; a++) {
           const need = chunks[c].filter((r) => !got[r.i]);
@@ -204,7 +203,7 @@ export async function translateSegments(segs: Seg[], lang: string): Promise<Out[
   if (under.length && !mtOnly) await run(under, 'expand');
   // المقاطع التي ما زالت بلا ترجمة: واحداً واحداً
   const miss = base.filter((r) => !tr[r.i]);
-  for (const r of miss) Object.assign(tr, await translateBatch([r], lang, 'normal', ctx));
+  for (const r of miss) { if (reqSignal()?.aborted) break; Object.assign(tr, await translateBatch([r], lang, 'normal', ctx)); }
   console.log(`[dub] segs=${segs.length} missing=${base.filter((r) => !tr[r.i]).length} pollinations=${ctx.llm} mt=${ctx.mt} gemini=${ctx.gem}`);
   return segs.map((s, i) => {
     const t = tr[i] || '';
@@ -231,7 +230,7 @@ export function registerDubRoutes(app: Express) {
       } else if (url) {
         const id = extractYouTubeVideoId(url);
         if (!id || !/youtu/i.test(url)) return res.status(400).json({ success: false, error: 'الدبلجة تدعم روابط يوتيوب أو لصق ملف SRT/VTT' });
-        const r = await transcribeYouTube(id, 'ar');
+        const r = await transcribeYouTube(id, 'ar', { noGemini: req.body?.allowGemini !== true });
         title = r.title || '';
         if (r.items && r.items.length) { items = r.items; approx = !!r.approx; }
         else {
@@ -250,6 +249,7 @@ export function registerDubRoutes(app: Express) {
       if (!out.some((o) => o.tr)) return res.status(502).json({ success: false, error: 'تعذرت الترجمة من كل المصادر الآن، حاول لاحقاً' });
       return res.json({ success: true, title, approx, target, segments: out });
     } catch (e: any) {
+      if (e?.needsGemini) return res.json({ success: false, needsGemini: true, calls: e.calls || 1, error: 'الفيديو بلا ترجمة جاهزة: تفريغه يحتاج Gemini' });
       console.error('[dub] error', e);
       const m = String(e?.message || '');
       return res.status(500).json({ success: false, error: m.startsWith('خطأ:') ? m : 'خطأ في الخادم: ' + m.slice(0, 160) });

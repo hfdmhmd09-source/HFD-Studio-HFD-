@@ -56,6 +56,8 @@ export interface SceneItem {
   bgStyle?: string;
   bgPalette?: number;
   overlay?: import('./imageText').ImageText; // نص مكتوب على صورة المشهد
+  videoStart?: number; // ثانية بداية مقطع فيديو المشهد
+  manual?: boolean; // تخطيط يدوي: لا يعيد التطبيق توزيع المشاهد تلقائياً
 }
 
 export interface StoryboardSceneDef {
@@ -289,8 +291,10 @@ export class SceneImageService {
 
   private async requestWakeLock(): Promise<void> {
     try {
+      if (this.wakeLockSentinel && !this.wakeLockSentinel.released) return; // لا قفل ثانٍ (كان الأول يضيع فتبقى الشاشة مضاءة)
       if (typeof navigator !== 'undefined' && 'wakeLock' in navigator && (navigator as any).wakeLock) {
-        this.wakeLockSentinel = await (navigator as any).wakeLock.request('screen');
+        const s = await (navigator as any).wakeLock.request('screen');
+        if (this.wakeLockSentinel && !this.wakeLockSentinel.released) { try { s.release(); } catch {} } else this.wakeLockSentinel = s;
       }
     } catch {}
   }
@@ -936,7 +940,7 @@ export class SceneImageService {
           error: `${status || ''} ${String(err?.message || err).slice(0, 120)}`,
           timestamp: new Date().toLocaleTimeString()
         });
-        if (attempt >= maxAttempts || err?.exhausted) break;
+        if (attempt >= maxAttempts || err?.exhausted || status === 429) break; // حصة/ضغط: لا نكرر الطلب، ننتقل لـFlux مباشرة
         if (err?.noImage) promptNow = simplifyPromptForRetry(finalPrompt);
         const waitSec = status === 429 ? 20 * attempt : 6 * attempt;
         onAttemptProgress?.(index, totalScenes, attempt + 1, maxAttempts, waitSec);
@@ -1083,7 +1087,7 @@ export class SceneImageService {
           isLoading: false,
           isFailed: true
         };
-        onSceneReady?.(currentList[listIndex], sceneIndex, [...currentList]);
+        onSceneReady?.(currentList[listIndex], listIndex, [...currentList]);
         continue;
       }
 
@@ -1134,7 +1138,7 @@ export class SceneImageService {
       }
 
       currentList[listIndex] = generatedScene;
-      onSceneReady?.(generatedScene, sceneIndex, [...currentList]);
+      onSceneReady?.(generatedScene, listIndex, [...currentList]);
 
       if (this.isStoppedFlag || this.isPausedFlag || this.currentRunId !== runId) {
         break;

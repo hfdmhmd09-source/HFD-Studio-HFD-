@@ -1,16 +1,18 @@
 // HFD Studio - مفتاح خاص لكل مستخدم (يُرسل في ترويسات الطلب ولا يُخزَّن على الخادم)
 import { AsyncLocalStorage } from 'node:async_hooks';
 import type { Request, Response, NextFunction } from 'express';
+import { findAspect } from '../services/aspects';
 
-export type KeyName = 'gemini' | 'pollinations' | 'pixabay' | 'pexels' | 'supadata' | 'cfaccount' | 'cftoken' | 'azure';
-const HDR: Record<KeyName, string> = { gemini: 'x-gemini-key', pollinations: 'x-pollinations-key', pixabay: 'x-pixabay-key', pexels: 'x-pexels-key', supadata: 'x-supadata-key', cfaccount: 'x-cf-account', cftoken: 'x-cf-token', azure: 'x-azure-key' };
-const ENV: Record<KeyName, string[]> = { gemini: ['GEMINI_API_KEY', 'API_KEY'], pollinations: ['POLLINATIONS_API_KEY'], pixabay: ['PIXABAY_API_KEY'], pexels: ['PEXELS_API_KEY'], supadata: ['SUPADATA_API_KEY'], cfaccount: ['CF_ACCOUNT_ID'], cftoken: ['CF_API_TOKEN'], azure: ['AZURE_SPEECH_KEY'] };
-const store = new AsyncLocalStorage<Partial<Record<KeyName, string>>>();
+export type KeyName = 'gemini' | 'pollinations' | 'pixabay' | 'pexels' | 'supadata' | 'cfaccount' | 'cftoken' | 'azure' | 'gcloud' | 'eleven';
+const HDR: Record<KeyName, string> = { gemini: 'x-gemini-key', pollinations: 'x-pollinations-key', pixabay: 'x-pixabay-key', pexels: 'x-pexels-key', supadata: 'x-supadata-key', cfaccount: 'x-cf-account', cftoken: 'x-cf-token', azure: 'x-azure-key', gcloud: 'x-gcloud-key', eleven: 'x-eleven-key' };
+const ENV: Record<KeyName, string[]> = { gemini: ['GEMINI_API_KEY', 'API_KEY'], pollinations: ['POLLINATIONS_API_KEY'], pixabay: ['PIXABAY_API_KEY'], pexels: ['PEXELS_API_KEY'], supadata: ['SUPADATA_API_KEY'], cfaccount: ['CF_ACCOUNT_ID'], cftoken: ['CF_API_TOKEN'], azure: ['AZURE_SPEECH_KEY'], gcloud: ['GOOGLE_TTS_KEY'], eleven: ['ELEVENLABS_API_KEY'] };
+type Ctx = Partial<Record<KeyName | 'aspect', string>> & { sig?: AbortSignal };
+const store = new AsyncLocalStorage<Ctx>();
 const clean = (v: unknown) => (typeof v === 'string' && /^[\w.\-]{8,200}$/.test(v.trim()) ? v.trim() : '');
 
 // يجب تركيبه بعد express.json/raw ليبقى السياق ثابتاً حتى نهاية المعالج
-export function userKeys(req: Request, _res: Response, next: NextFunction) {
-  const k: Partial<Record<KeyName, string>> = {};
+export function userKeys(req: Request, res: Response, next: NextFunction) {
+  const k: Ctx = {};
   const ck = String(req.headers.cookie || '');
   (Object.keys(HDR) as KeyName[]).forEach((n) => {
     // الترويسة أولاً، ثم الكوكي (احتياط إن تعذّر تعديل fetch في المتصفح)
@@ -18,8 +20,22 @@ export function userKeys(req: Request, _res: Response, next: NextFunction) {
     const v = clean(req.headers[HDR[n]]) || clean(m ? decodeURIComponent(m[1]) : '');
     if (v) k[n] = v;
   });
+  // شكل الفيديو الحالي (ترويسة x-aspect ثم الكوكي)
+  try {
+    const am = ck.match(/(?:^|;\s*)hfd_aspect=([^;]+)/);
+    const av = String(req.headers['x-aspect'] || (am ? decodeURIComponent(am[1]) : ''));
+    if (/^\d{1,2}:\d{1,2}$/.test(av)) k.aspect = av;
+  } catch {}
+  // إشارة إلغاء: تُفعَّل إن قطع العميل الاتصال قبل اكتمال الرد (إيقاف/خروج) فتُلغى طلبات Gemini الجارية ولا تُطلق جديدة
+  const ac = new AbortController();
+  res.on('close', () => { if (!res.writableFinished) ac.abort(); });
+  k.sig = ac.signal;
   store.run(k, next);
 }
+export const reqSignal = (): AbortSignal | undefined => store.getStore()?.sig;
+
+// تعريف شكل الفيديو للطلب الجاري (الافتراضي 9:16)
+export const reqAspect = () => findAspect(store.getStore()?.aspect);
 
 // مفتاح المستخدم أولاً؛ مفاتيح صاحب التطبيق (Secrets) لا تُستعمل إلا إذا ضُبط ALLOW_OWNER_KEYS=1
 export function getKey(n: KeyName): string {

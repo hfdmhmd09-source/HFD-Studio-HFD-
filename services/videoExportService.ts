@@ -7,13 +7,25 @@
 
 import { educationDetector, EducationValueType } from './educationDetector';
 import { getDynamicInterval } from './storyboardTimingService';
-import { resolveTimedSubtitles, pickSubtitle, getSubOffset, shiftSubs } from './subtitleSync';
+import { splitSentences, resolveTimedSubtitles, pickSubtitle, getSubOffset, shiftSubs, getSyncInfo, subFrac, getSubChunk, wordChunk } from './subtitleSync';
 import { getMotion, motionPose, MOTION_STILL, type Pose } from './motionPref';
 import { getFx, drawTransition, drawLook, activeWordIndex, drawLineHighlight } from './sceneFx';
 import { loadImageCors } from './imageUtils';
-import { loadSubLangs, ensureSubTranslations, subTracks, fitTracks } from './subLangs';
+import { loadSubLangs, ensureSubTranslations, subTracks, fitTracks, fitPaged, fitChunk } from './subLangs';
 import { drawIntroCard, INTRO_SEC } from './introCard';
+import { drawHook, drawHookBg, drawHookHero, findQuoteRange, loadHook } from './hook';
+import { ensureHookImage } from './hookImage';
+import { getHookVoice } from './hookVoice';
+import { drawCta, ctaLine, loadCta } from './ctaCard';
+import { canvasDir } from './canvasText';
+import { IMG_TEXT_Y } from './imageText';
+import { getSubStyle } from './subStyles';
+import { drawOutroCard, OUTRO_SEC, OUTRO_LOCAL, multiLangTitle } from './outroCard';
 import { drawImageText } from './imageText';
+import { drawWatermark } from './watermark';
+import { findAspect } from './aspects';
+import { computeLoudGain } from './loudness';
+import { stripCues } from './cueStrip';
 
 export interface VideoExportOptions {
   audioUrl: string;
@@ -23,7 +35,8 @@ export interface VideoExportOptions {
   sceneImageUrl?: string | null;
   sceneImages?: ({ imageUrl: string; sentenceText?: string; startSec?: number; endSec?: number } | string)[] | null;
   srtContent?: string | null; // SRT حقيقي (مستورد) يُفضَّل على تحليل الصوت؛ يُهمل المُولَّد تقديرياً
-  aspectRatio?: '9:16' | '16:9' | '1:1';
+  aspectRatio?: string; // معرّف من سجل ASPECTS (services/aspects.ts)
+  loudness?: boolean; // تثبيت مستوى الصوت عند -14 LUFS داخل التصدير
   showSubtitles?: boolean;
   isEducationMode?: boolean;
   educationValueType?: EducationValueType;
@@ -33,6 +46,11 @@ export interface VideoExportOptions {
   showWaveform?: boolean;
   showTimer?: boolean;
   introTitle?: string | null; // مشهد 0: عنوان بطاقة الافتتاح (null = بلا مقدمة)
+  outroTitle?: string | null; // بطاقة ختام بعد الصوت (null = بلا ختام)
+  hookTitle?: string | null; // هوك: نص كبير أول ثوانٍ من الصوت (null = بلا هوك)
+  hookSec?: number; // مدة الهوك بالثواني (3/5/7)
+  hookCold?: boolean; // مقدمة صوتية: مقطع جملة الاقتباس من الصوت نفسه قبل الفيديو
+  onNotice?: (msg: string) => void;
   onProgress?: (progressPercent: number) => void;
   signal?: AbortSignal;
 }
@@ -52,6 +70,7 @@ export class VideoExportService {
       sceneImages,
       srtContent,
       aspectRatio = '9:16',
+      loudness = false,
       showSubtitles = true,
       isEducationMode = false,
       educationValueType = 'all',
@@ -61,11 +80,18 @@ export class VideoExportService {
       showWaveform = true,
       showTimer = true,
       introTitle = null,
+      outroTitle = null,
+      hookTitle = null,
+      hookSec = 5,
+      hookCold = false,
+      onNotice,
       onProgress,
       signal
     } = options;
 
-    return new Promise(async (resolve, reject) => {
+    return new Promise(async (resolve, rejectRaw) => {
+      let failed = false; // بعد أي فشل لا يُرفع التسجيل الناقص للتحويل على الخادم
+      const reject = (e?: any) => { failed = true; rejectRaw(e); };
       let audioCtx: AudioContext | null = null;
       let audio: HTMLAudioElement | null = null;
       let animationFrameId: number | null = null;
@@ -74,10 +100,14 @@ export class VideoExportService {
       let wakeLock: any = null;
       const preloadedSceneImgs: (HTMLImageElement | null)[] = [];
       let lastVidIdx = -1;
+      let tAudio: HTMLAudioElement | null = null; // عنصر صوت المقدمة الصوتية
+      let heroAudio: HTMLAudioElement | null = null; // صوت مشهد 0
 
       const cleanup = () => {
         preloadedSceneImgs.forEach((m: any) => { try { m?.pause?.(); } catch {} });
         try { wakeLock?.release(); } catch {}
+        try { tAudio?.pause(); } catch {}
+        try { heroAudio?.pause(); if (heroAudio?.src && heroAudio.src.startsWith('blob:')) URL.revokeObjectURL(heroAudio.src); } catch {}
         if (animationFrameId) cancelAnimationFrame(animationFrameId);
         if (audio) {
           audio.pause();
@@ -103,8 +133,9 @@ export class VideoExportService {
 
       try {
         // Dimensions (9:16 vertical standard for TikTok/Shorts: 720x1280)
-        const width = aspectRatio === '9:16' ? 720 : aspectRatio === '16:9' ? 1280 : 720;
-        const height = aspectRatio === '9:16' ? 1280 : aspectRatio === '16:9' ? 720 : 720;
+        const AS = findAspect(aspectRatio);
+        const width = AS.w;
+        const height = AS.h;
 
         const canvas = document.createElement('canvas');
         canvas.width = width;
@@ -175,7 +206,23 @@ export class VideoExportService {
         audioCtx = new AudioCtxClass();
         const audioSource = audioCtx.createMediaElementSource(audio);
         const streamDest = audioCtx.createMediaStreamDestination();
-        audioSource.connect(streamDest);
+        let chainIn: any = streamDest; // مدخل سلسلة الصوت (يشاركه صوت المقدمة)
+        if (loudness) {
+          const ac: any = audioCtx;
+          // تثبيت المستوى: قياس LUFS محلي ثم كسب ثابت + محدِّد ذروة (سقف -1 dBFS)
+          const lr = await computeLoudGain(audioUrl);
+          const gainNode = ac.createGain();
+          gainNode.gain.value = Math.pow(10, lr.gainDb / 20);
+          // محدِّد ناعم (بلا كسب تعويضي): خطي حتى 0.7 ثم يلين نحو سقف -1 dBFS
+          const lim = ac.createWaveShaper();
+          const cv = new Float32Array(2049);
+          for (let i = 0; i < cv.length; i++) { const x = (i / 1024) - 1, a = Math.abs(x); cv[i] = (a < 0.7 ? a : 0.7 + 0.19 * Math.tanh((a - 0.7) / 0.19)) * (x < 0 ? -1 : 1); }
+          lim.curve = cv;
+          chainIn = gainNode; audioSource.connect(gainNode); gainNode.connect(lim); lim.connect(streamDest);
+          try { console.info('[loudness]', Math.round(lr.lufs * 10) / 10, 'LUFS →', Math.round(lr.gainDb * 10) / 10, 'dB'); } catch {}
+        } else {
+          audioSource.connect(streamDest);
+        }
 
         // 4. Canvas Video Stream (30 FPS standard)
         const canvasStream = canvas.captureStream(30);
@@ -230,7 +277,7 @@ export class VideoExportService {
           if (watchdog) clearTimeout(watchdog);
           try { wakeLock?.release(); } catch {}
           cleanup();
-          if (signal?.aborted) return;
+          if (signal?.aborted || failed) return;
           const recordedBlob = new Blob(chunks, { type: chosenMime });
           onProgress?.(95);
 
@@ -276,32 +323,131 @@ export class VideoExportService {
         };
 
         // 6. Split text into subtitle phrases and compute timing
-        const cleanText = text.replace(/\[[\s\S]*?\]/g, '').replace(/\([\s\S]*?\)/g, '').trim();
-        const sentences = cleanText
-          .split(/[.،؛!؟\n]+/)
-          .map((s) => s.trim())
-          .filter((s) => s.length > 0);
+        const cleanText = stripCues(text).trim();
+        const sentences = splitSentences(cleanText);
 
 
 
         // توقيت الترجمة من الصوت الفعلي (تحليل محلي بلا طلبات)؛ عند الفشل يعود التقدير بعدد الحروف
-        const timedSubtitles = shiftSubs(await resolveTimedSubtitles({ srtContent, text, audioUrl, total: totalDuration }), getSubOffset());
+        const rawSubs = await resolveTimedSubtitles({ srtContent, text, audioUrl, total: totalDuration });
+        const timedSubtitles = shiftSubs(rawSubs, getSubOffset());
         const subLangs = loadSubLangs();
         if (subLangs.some((l) => l !== 'ar')) await ensureSubTranslations(timedSubtitles.map((s) => s.text), subLangs);
+        const introText = introTitle ? await multiLangTitle(introTitle, subLangs) : '';
+        const hookText = hookTitle ? await multiLangTitle(hookTitle, subLangs) : '';
+        await ensureHookImage(loadHook().img).catch(() => null);
+        const outroText = outroTitle ? await multiLangTitle(outroTitle, subLangs, OUTRO_LOCAL) : '';
+
+        // مقدمة صوتية: مقطع جملة الاقتباس من الصوت الجاهز نفسه قبل الفيديو (توقيت حقيقي فقط، وإلا يبقى الهوك العادي)
+        let teaser: { s: number; e: number } | null = null;
+        let tGain: any = null;
+        if (hookCold && hookTitle && !(hookText && loadHook().place === 'pre')) {
+          const si = getSyncInfo();
+          const reliable = !!(srtContent && srtContent.includes('-->')) || si.src === 'dry' || si.src === 'words' || (si.src === 'mix' && si.dp);
+          const rg = reliable ? findQuoteRange(rawSubs, hookTitle) : null;
+          if (rg) {
+            try {
+              const a2 = new Audio();
+              a2.crossOrigin = 'anonymous';
+              a2.preload = 'auto';
+              a2.src = audioUrl;
+              await new Promise<void>((res) => { a2.oncanplay = () => res(); a2.onerror = () => res(); setTimeout(res, 8000); });
+              await new Promise<void>((res) => { a2.onseeked = () => res(); a2.currentTime = rg.s; setTimeout(res, 3000); });
+              const ac2: any = audioCtx;
+              const src2 = ac2.createMediaElementSource(a2);
+              tGain = ac2.createGain();
+              tGain.gain.value = 0;
+              src2.connect(tGain); tGain.connect(chainIn);
+              tAudio = a2; teaser = rg;
+            } catch { teaser = null; tAudio = null; }
+          }
+          if (!teaser) onNotice?.(!reliable ? 'المقدمة الصوتية: توقيت الجمل غير دقيق (يلزم صوت مولَّد حديثاً أو ملف SRT)، استُعمل الهوك العادي' : 'المقدمة الصوتية: الاقتباس غير موجود في النص أو أطول من 7 ثوانٍ، استُعمل الهوك العادي');
+        }
+        const tLen = teaser ? teaser.e - teaser.s : 0;
+        let teaserPhase = !!teaser;
+        let teaserT0 = 0;
 
         // 7. Render Loop (Canvas Animation)
         const motionMode = getMotion();
         const fx = getFx();
         const introSec = introTitle ? INTRO_SEC : 0;
+        const outroSec = outroTitle ? OUTRO_SEC : 0;
         let introT0 = 0;
         let introPhase = introSec > 0;
+        // مشهد 0 قبل الصوت (صورة الهوك + نصه)؛ المدة من إعداد الهوك
+        let heroVoiceSec = 0;
+        if (hookTitle && hookText && loadHook().place === 'pre' && loadHook().voice) {
+          try {
+            const hv = await getHookVoice(hookTitle, loadHook().eng);
+            const ha = new Audio();
+            ha.crossOrigin = 'anonymous';
+            ha.preload = 'auto';
+            ha.src = hv.url;
+            ha.playbackRate = hv.rate;
+            await new Promise<void>((res) => { ha.oncanplay = () => res(); ha.onerror = () => res(); setTimeout(res, 8000); });
+            const hs = (audioCtx as any).createMediaElementSource(ha);
+            hs.connect(chainIn);
+            heroAudio = ha; heroVoiceSec = hv.dur / hv.rate;
+          } catch (e: any) { heroAudio = null; onNotice?.('صوت الهوك: ' + String(e?.message || e).slice(0, 90) + ' — يبقى مشهد 0 صامتاً'); }
+        }
+        const heroSec = hookText && loadHook().place === 'pre' ? Math.max(loadHook().pre, heroVoiceSec ? heroVoiceSec + 0.4 : 0) : 0;
+        let heroT0 = 0;
+        let heroPhase = heroSec > 0;
         const renderFrame = () => {
           if (!audio) return;
+          if (heroPhase) {
+            if (!heroT0) { heroT0 = performance.now(); try { heroAudio?.play().catch(() => {}); } catch {} }
+            const hEl = (performance.now() - heroT0) / 1000;
+            if (hEl < heroSec) {
+              drawHookHero(ctx, width, height, preloadedSceneImgs[0] as any, hookText, hEl, heroSec);
+              drawWatermark(ctx, width, height, undefined, 0, false, { hookSec: 0, total: 0, pre: true });
+              onProgress?.(0);
+              animationFrameId = requestAnimationFrame(renderFrame);
+              return;
+            }
+            heroPhase = false;
+            if (!introPhase) audio.play().catch((e) => { cleanup(); reject(e); });
+          }
+          if (teaserPhase) {
+            if (!teaserT0) {
+              teaserT0 = performance.now();
+              try {
+                tAudio!.play().catch(() => {});
+                const now = (audioCtx as any).currentTime;
+                tGain.gain.setValueAtTime(0, now);
+                tGain.gain.linearRampToValueAtTime(1, now + 0.12);
+                tGain.gain.setValueAtTime(1, now + Math.max(0.12, tLen - 0.15));
+                tGain.gain.linearRampToValueAtTime(0, now + tLen);
+              } catch {}
+            }
+            const tEl = (performance.now() - teaserT0) / 1000;
+            const tTot = tLen + 0.3;
+            if (tEl < tTot) {
+              ctx.fillStyle = '#000'; ctx.fillRect(0, 0, width, height);
+              const im: any = preloadedSceneImgs[0];
+              const sw = im ? (im.naturalWidth || im.videoWidth || 0) : 0, sh = im ? (im.naturalHeight || im.videoHeight || 0) : 0;
+              if (sw && sh) {
+                const sc = Math.max(width / sw, height / sh) * (1 + 0.04 * Math.min(1, tEl / tTot));
+                ctx.drawImage(im, (width - sw * sc) / 2, (height - sh * sc) / 2, sw * sc, sh * sc);
+              }
+              const ov = ctx.createLinearGradient(0, 0, 0, height);
+              ov.addColorStop(0, 'rgba(0,0,0,0.35)'); ov.addColorStop(1, 'rgba(0,0,0,0.55)');
+              ctx.fillStyle = ov; ctx.fillRect(0, 0, width, height);
+              if (hookText) drawHook(ctx, width, height, hookText, tEl, tTot);
+              drawWatermark(ctx, width, height, undefined, 0, false, { hookSec: 0, total: 0, pre: true });
+              onProgress?.(0);
+              animationFrameId = requestAnimationFrame(renderFrame);
+              return;
+            }
+            teaserPhase = false;
+            try { tAudio!.pause(); } catch {}
+            audio.play().catch((e) => { cleanup(); reject(e); });
+          }
           if (introPhase) {
             if (!introT0) introT0 = performance.now();
             const introEl = (performance.now() - introT0) / 1000;
             if (introEl < introSec) {
-              drawIntroCard(ctx, width, height, preloadedSceneImgs[0] as any, introTitle as string, introEl, introSec);
+              drawIntroCard(ctx, width, height, preloadedSceneImgs[0] as any, introText || (introTitle as string), introEl, introSec);
               onProgress?.(0);
               animationFrameId = requestAnimationFrame(renderFrame);
               return;
@@ -367,7 +513,7 @@ export class VideoExportService {
             if (pv && pv.tagName === 'VIDEO') setTimeout(() => { try { pv.pause(); } catch {} }, 600);
             const nv: any = preloadedSceneImgs[currentSceneIndex];
             if (nv && nv.tagName === 'VIDEO') {
-              try { nv.currentTime = 0; } catch {}
+              try { nv.currentTime = Number(((sceneImages as any[])[currentSceneIndex] || {}).videoStart) || 0; } catch {}
               nv.play().catch(() => {});
             }
             lastVidIdx = currentSceneIndex;
@@ -438,8 +584,9 @@ export class VideoExportService {
             ctx.fillRect(0, 0, width, height);
           }
 
-          // B. Top Header Branding Badge (Minimalist & Aesthetic)
-          ctx.fillStyle = 'rgba(255, 255, 255, 0.95)';
+          if (hookText && !teaser && !heroSec) drawHookBg(ctx, width, height, currentTime, hookSec);
+          // B. شريط التطبيق العلوي (اختياري، مطفأ افتراضياً)
+          ctx.fillStyle = loadCta().brand ? 'rgba(255, 255, 255, 0.95)' : 'rgba(0, 0, 0, 0)';
           ctx.font = 'bold 24px "Cairo", "Tajawal", sans-serif';
           ctx.textAlign = 'center';
           ctx.fillText('🎙️ HFD Studio', width / 2, 65);
@@ -477,6 +624,9 @@ export class VideoExportService {
 
           // نص مكتوب على صورة المشهد (إن وُجد)
           drawImageText(ctx, width, height, Array.isArray(sceneImages) ? (sceneImages as any[])[currentSceneIndex]?.overlay : null);
+          if (hookText && !teaser && !heroSec) drawHook(ctx, width, height, hookText, currentTime, hookSec);
+          drawCta(ctx, width, height, loadCta().on ? ctaLine(text) : '', currentTime, totalDuration, hookText && !heroSec ? hookSec : 0, (() => { const o = (sceneImages as any[])?.[currentSceneIndex]?.overlay; return o?.text ? IMG_TEXT_Y[o.pos as 'top'] : undefined; })());
+          drawWatermark(ctx, width, height, undefined, currentTime, false, { hookSec: hookText && !heroSec ? hookSec : 0, total: totalDuration });
 
           // D. BURN-IN SUBTITLES (أسفل الكادر 9:16 - TikTok & Shorts Standard)
           const currentBgKind = sceneBgKinds?.[currentSceneIndex];
@@ -486,46 +636,57 @@ export class VideoExportService {
             // v93: حجم الترجمة (3 مستويات) مع ضبط تلقائي حسب طول الجملة
             const subBoxWidth = width - 70;
             const subBoxX = 35;
-            const baseSize = subtitleSize === 'xl' ? 46 : subtitleSize === 'large' ? 38 : 27;
+            const ss = getSubStyle();
+            const baseSize = (subtitleSize === 'xl' ? 46 : subtitleSize === 'large' ? 38 : 27) * ss.scale;
             const maxTextW = subBoxWidth - 70;
             const tracks = subTracks(subText, subLangs);
-            const fit = fitTracks(ctx, tracks, maxTextW, baseSize, 27, 3);
+            const chN = getSubChunk();
+            const ch = chN ? wordChunk(currentSub, currentTime, chN) : null;
+            const fit: ReturnType<typeof fitPaged> & { fonts?: number[] } = ch ? fitChunk(ctx, subText, subLangs, ch.text, maxTextW, baseSize, subFrac(currentSub, currentTime)) : fitPaged(ctx, tracks, maxTextW, baseSize, subFrac(currentSub, currentTime));
             const fontPx = fit.fontPx;
             const lines = fit.lines;
-            const displayLines = lines.slice(0, tracks.length > 1 ? 6 : 4);
-            const lineHeight = Math.round(fontPx * 1.35);
-            const subBoxHeight = Math.max(110, displayLines.length * lineHeight + 46);
-            const subY = showWaveform ? height * 0.70 : height * 0.74;
+            const displayLines = lines.slice(0, ch || tracks.length > 1 ? 6 : 4);
+            const fonts = displayLines.map((_l, i) => (fit.fonts ? fit.fonts[i] : fontPx));
+            const hs = fonts.map((f) => Math.round(f * 1.35));
+            const cy: number[] = [];
+            hs.forEach((h, i) => cy.push(i ? cy[i - 1] + (hs[i - 1] + h) / 2 : 0));
+            const subBoxHeight = Math.max(110, hs.reduce((a, b) => a + b, 0) + 46);
+            const subY = showWaveform ? height * Math.min(0.70, ss.y) : height * ss.y;
 
-            ctx.fillStyle = 'rgba(2, 6, 23, 0.88)';
-            if (ctx.roundRect) {
-              ctx.beginPath();
-              ctx.roundRect(subBoxX, subY, subBoxWidth, subBoxHeight, 22);
-              ctx.fill();
-            } else {
-              ctx.fillRect(subBoxX, subY, subBoxWidth, subBoxHeight);
+            if (ss.fill) {
+              const bx = ss.full ? 0 : subBoxX, bw = ss.full ? width : subBoxWidth;
+              ctx.fillStyle = ss.fill;
+              if (ctx.roundRect && ss.radius > 0) {
+                ctx.beginPath();
+                ctx.roundRect(bx, subY, bw, subBoxHeight, ss.radius);
+                ctx.fill();
+              } else {
+                ctx.fillRect(bx, subY, bw, subBoxHeight);
+              }
+              if (ss.border) { ctx.strokeStyle = ss.border; ctx.lineWidth = 1.5; ctx.stroke(); }
             }
-            ctx.strokeStyle = 'rgba(255, 255, 255, 0.18)';
-            ctx.lineWidth = 1.5;
-            ctx.stroke();
 
-            const startLineY = subY + (subBoxHeight - (displayLines.length - 1) * lineHeight) / 2 + fontPx * 0.3;
+            const startLineY = subY + (subBoxHeight - (cy.length ? cy[cy.length - 1] : 0)) / 2;
             // إبراز الكلمة الجارية (تقدير بنصيب الحروف من زمن الجملة)
-            const hlWord = tracks.length === 1 && fx.subHl !== 'off' && currentSub && currentSub.end > currentSub.start
-              ? activeWordIndex(subText, (currentTime - currentSub.start) / (currentSub.end - currentSub.start))
+            const hlWord = ch ? (chN > 1 && fx.subHl !== 'off' ? ch.local : -1) : tracks.length === 1 && fx.subHl !== 'off' && currentSub && currentSub.end > currentSub.start
+              ? activeWordIndex(subText, subFrac(currentSub, currentTime))
               : -1;
-            let wordsBefore = 0;
+            let wordsBefore = fit.wordOffset;
             displayLines.forEach((line, lIdx) => {
-              const lineY = startLineY + lIdx * lineHeight;
-              ctx.font = `bold ${fontPx}px "Cairo", "Tajawal", sans-serif`;
+              const lineY = startLineY + cy[lIdx] + fonts[lIdx] * 0.3;
+              ctx.font = `bold ${fonts[lIdx]}px "Cairo", "Tajawal", sans-serif`;
               ctx.textAlign = 'center';
-              ctx.strokeStyle = 'rgba(0, 0, 0, 0.9)';
-              ctx.lineWidth = 4;
-              ctx.strokeText(line, width / 2, lineY);
-              ctx.fillStyle = fit.tIdx[lIdx] ? '#fde68a' : '#ffffff';
+              ctx.direction = canvasDir(line);
+              ctx.strokeStyle = ss.stroke;
+              ctx.lineWidth = ss.strokeW;
+              if (ss.strokeW > 0) ctx.strokeText(line, width / 2, lineY);
+              ctx.fillStyle = fit.tIdx[lIdx] ? ss.color2 : ss.color;
+              ctx.shadowColor = ss.glow || 'transparent'; ctx.shadowBlur = ss.glow ? 22 : 0;
               ctx.fillText(line, width / 2, lineY);
-              if (hlWord >= 0) drawLineHighlight(ctx, line, hlWord - wordsBefore, width / 2, lineY, fx.subHl);
+              ctx.shadowBlur = 0; ctx.shadowColor = 'transparent';
+              if (hlWord >= 0 && !(ch && fit.tIdx[lIdx])) drawLineHighlight(ctx, line, hlWord - wordsBefore, width / 2, lineY, fx.subHl);
               wordsBefore += line.split(' ').length;
+              ctx.direction = 'inherit';
             });
           }
 
@@ -586,6 +747,15 @@ export class VideoExportService {
           // Continue loop until playback ends
           if (!audio.ended) { // نرسم حتى ينتهي الصوت فعلاً لا حتى المدة التقديرية
             animationFrameId = requestAnimationFrame(renderFrame);
+          } else if (outroSec > 0) {
+            const oT0 = performance.now();
+            const outroLoop = () => {
+              const oEl = (performance.now() - oT0) / 1000;
+              if (oEl >= outroSec) return;
+              drawOutroCard(ctx, width, height, preloadedSceneImgs[preloadedSceneImgs.length - 1] as any, outroText || (outroTitle as string), oEl, outroSec);
+              animationFrameId = requestAnimationFrame(outroLoop);
+            };
+            outroLoop();
           }
         };
 
@@ -593,8 +763,8 @@ export class VideoExportService {
         mediaRecorder.start(250);
         watchdog = setTimeout(() => {
           if (mediaRecorder && mediaRecorder.state === 'recording') mediaRecorder.stop();
-        }, (totalDuration + 5 + introSec) * 1000);
-        if (!introSec) {
+        }, (totalDuration + 5 + introSec + outroSec + heroSec + (teaser ? tLen + 0.3 : 0)) * 1000);
+        if (!introSec && !teaser && !heroSec) {
           audio.play().catch((playErr) => {
             cleanup();
             reject(playErr);
@@ -610,7 +780,7 @@ export class VideoExportService {
               if (mediaRecorder && mediaRecorder.state === 'recording') {
                 mediaRecorder.stop();
               }
-            }, 300);
+            }, 300 + outroSec * 1000);
           }
         };
       } catch (err) {

@@ -19,7 +19,7 @@ export type TtsProvider = {
 
 const PROVIDERS = new Map<string, TtsProvider>();
 const AUTO_ORDER = ['azure', 'edge', 'cloudflare', 'google']; // التلقائي: الأجود أولاً (Azure يعمل فقط إن وُجد المفتاح)
-const UI_ORDER = ['google', 'edge', 'cloudflare', 'azure']; // ترتيب النافذة: بلا مفتاح ثم بمفتاح
+const UI_ORDER = ['google', 'edge', 'cloudflare', 'azure', 'gcloud', 'elevenlabs']; // ترتيب النافذة: بلا مفتاح ثم بمفتاح
 const COOL_MS = 5 * 60 * 1000;
 const down = new Map<string, number>();
 const UA = 'Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120 Mobile Safari/537.36';
@@ -166,6 +166,110 @@ registerTtsProvider({
         signal: AbortSignal.timeout(30000)
       });
       if (!res.ok) throw new Error(res.status === 401 || res.status === 403 ? 'مفتاح أو منطقة Azure غير صالحين' : 'HTTP ' + res.status);
+      const b = Buffer.from(await res.arrayBuffer());
+      if (!isMp3(b)) throw new Error('رد ليس MP3 (' + b.length + 'B)');
+      bufs.push(b);
+    }
+    if (!bufs.length) throw new Error('نص فارغ');
+    return Buffer.concat(bufs);
+  }
+});
+
+// ---- Google Cloud TTS (Chirp 3 HD، بمفتاح API): مليون حرف شهرياً مجاناً ثم يُحاسَب. اختياري صرف: لا يدخل في «تلقائي» أبداً ----
+const GC_LOC: Record<string, string> = { ar: 'ar-XA', fr: 'fr-FR', en: 'en-US', es: 'es-ES', de: 'de-DE', it: 'it-IT', nl: 'nl-NL', tr: 'tr-TR', pt: 'pt-BR', ru: 'ru-RU' };
+const GC_VOICES: [string, string][] = [['Charon', 'Charon (رجل)'], ['Fenrir', 'Fenrir (رجل)'], ['Orus', 'Orus (رجل)'], ['Puck', 'Puck (رجل)'], ['Enceladus', 'Enceladus (رجل)'], ['Kore', 'Kore (امرأة)'], ['Aoede', 'Aoede (امرأة)'], ['Leda', 'Leda (امرأة)'], ['Zephyr', 'Zephyr (امرأة)'], ['Gacrux', 'Gacrux (امرأة)']];
+const GC_FEMALE = new Set(['Kore', 'Aoede', 'Leda', 'Zephyr', 'Gacrux']);
+const GC_CAP = 900000; // حدّ أمان أقل من المجاني (مليون). العدّاد في ذاكرة الخادم: يُصفَّر بإعادة تشغيله، فراقب لوحة Google أيضاً
+const gcUsed = new Map<string, number>();
+registerTtsProvider({
+  id: 'gcloud', label: 'Google Cloud', group: 'key', needsKey: true, dialects: false,
+  desc: 'Chirp 3 HD: أصوات بشرية جيدة بالعربية والفرنسية والإنجليزية · مليون حرف مجاناً شهرياً (يتطلب الفوترة) · اختياري',
+  voices: () => GC_VOICES,
+  hasLang: (l) => !!GC_LOC[l],
+  ready: () => !!getKey('gcloud'),
+  maxConc: 3,
+  run: async (r) => {
+    const key = getKey('gcloud');
+    if (!key) throw new Error('أضف مفتاح Google Cloud TTS من نافذة المفاتيح');
+    const loc = GC_LOC[r.lang];
+    const pool = GC_VOICES.filter(([id]) => GC_FEMALE.has(id) === (r.gender === 'f'));
+    const name = GC_VOICES.some(([id]) => id === r.pick) ? r.pick : pool[Math.max(0, r.rank) % pool.length][0];
+    const ck = new Date().toISOString().slice(0, 7) + '|' + key.slice(-8);
+    const bufs: Buffer[] = [];
+    for (const p of splitForTts(r.text, 1800)) {
+      if ((gcUsed.get(ck) || 0) + p.length > GC_CAP) throw new Error('بلغتَ حدّ الأمان الشهري (900 ألف حرف من مليون مجانية). اختر خادماً آخر أو ارفع الحدّ بإذنك');
+      const res = await fetch('https://texttospeech.googleapis.com/v1/text:synthesize?key=' + encodeURIComponent(key), {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ input: { text: p }, voice: { languageCode: loc, name: `${loc}-Chirp3-HD-${name}` }, audioConfig: { audioEncoding: 'MP3' } }),
+        signal: AbortSignal.timeout(30000)
+      });
+      if (!res.ok) {
+        const j: any = await res.json().catch(() => null);
+        const m = String(j?.error?.message || '');
+        if (res.status === 400 && /api key/i.test(m)) throw new Error('مفتاح Google Cloud غير صالح');
+        if (res.status === 403) throw new Error('فعّل Cloud Text-to-Speech API وحساب الفوترة لهذا المفتاح');
+        if (res.status === 429) throw new Error('تجاوزتَ حدّ الطلبات؛ حاول بعد قليل');
+        throw new Error('HTTP ' + res.status + (m ? ' ' + m.slice(0, 80) : ''));
+      }
+      const j: any = await res.json().catch(() => null);
+      const b = Buffer.from(String(j?.audioContent || ''), 'base64');
+      if (!isMp3(b)) throw new Error('رد ليس MP3 (' + b.length + 'B)');
+      gcUsed.set(ck, (gcUsed.get(ck) || 0) + p.length);
+      bufs.push(b);
+    }
+    if (!bufs.length) throw new Error('نص فارغ');
+    return Buffer.concat(bufs);
+  }
+});
+
+// ---- ElevenLabs (بمفتاح، اختياري صرف): الأجود غالباً لكنه مدفوع فعلياً (المجاني 10 آلاف حرف بلا ترخيص تجاري وقد يُحجب من الخوادم السحابية) ----
+const EL_LANGS = new Set(['ar', 'fr', 'en', 'es', 'de', 'it', 'pt', 'nl', 'tr', 'ru', 'pl', 'hi', 'ja', 'ko', 'zh']);
+const EL_VOICES: [string, string][] = [['pNInz6obpgDQGcFmaJgB', 'Adam (رجل)'], ['TxGEqnHWrfWFTfGW9XjX', 'Josh (رجل)'], ['ErXwobaYiN019PkySvjV', 'Antoni (رجل)'], ['21m00Tcm4TlvDq8ikWAM', 'Rachel (امرأة)'], ['EXAVITQu4vr4xnSDxMaL', 'Bella (امرأة)'], ['MF3mGyEYCl7XYWbV9V6O', 'Elli (امرأة)']];
+const elPremade = new Map<string, string>();
+async function elFallbackVoice(key: string, female: boolean): Promise<string> {
+  const k = female ? 'f' : 'm';
+  if (elPremade.has(k)) return elPremade.get(k)!;
+  const res = await fetch('https://api.elevenlabs.io/v1/voices', { headers: { 'xi-api-key': key }, signal: AbortSignal.timeout(15000) });
+  const j: any = await res.json().catch(() => null);
+  const v = (Array.isArray(j?.voices) ? j.voices : []).find((x: any) => x?.category === 'premade' && String(x?.labels?.gender || '').toLowerCase() === (female ? 'female' : 'male'));
+  if (!v?.voice_id) throw new Error('لا صوت جاهز متاح في حسابك');
+  elPremade.set(k, v.voice_id);
+  return v.voice_id;
+}
+registerTtsProvider({
+  id: 'elevenlabs', label: 'ElevenLabs', group: 'key', needsKey: true, dialects: false,
+  desc: 'جودة عالية · غالباً مدفوع (المجاني 10 آلاف حرف/شهر بلا ترخيص تجاري وقد يُحجب) · اختياري',
+  voices: () => EL_VOICES,
+  hasLang: (l) => EL_LANGS.has(l),
+  ready: () => !!getKey('eleven'),
+  maxConc: 2,
+  run: async (r) => {
+    const key = getKey('eleven');
+    if (!key) throw new Error('أضف مفتاح ElevenLabs من نافذة المفاتيح');
+    const female = r.gender === 'f';
+    const pool = EL_VOICES.filter(([, l]) => /امرأة/.test(l) === female);
+    let voice = EL_VOICES.some(([id]) => id === r.pick) ? r.pick : pool[Math.max(0, r.rank) % pool.length][0];
+    const bufs: Buffer[] = [];
+    for (const p of splitForTts(r.text, 2500)) {
+      let res: globalThis.Response | null = null, j: any = null;
+      for (let att = 0; att < 2; att++) {
+        res = await fetch(`https://api.elevenlabs.io/v1/text-to-speech/${voice}?output_format=mp3_44100_64`, {
+          method: 'POST', headers: { 'xi-api-key': key, 'Content-Type': 'application/json', Accept: 'audio/mpeg' },
+          body: JSON.stringify({ text: p, model_id: 'eleven_multilingual_v2' }), signal: AbortSignal.timeout(40000)
+        });
+        if (res.ok) break;
+        j = await res.json().catch(() => null);
+        if (res.status === 404 && att === 0) { voice = await elFallbackVoice(key, female); continue; } // صوت غير موجود في حسابك: نختار صوتاً جاهزاً
+        break;
+      }
+      if (!res || !res.ok) {
+        const st = String(j?.detail?.status || j?.detail || '');
+        if (/unusual_activity/i.test(st)) throw new Error('ElevenLabs حجب المجاني من هذا الخادم (نشاط غير معتاد)؛ يلزم خطة مدفوعة');
+        if (/quota/i.test(st)) throw new Error('انتهى رصيد ElevenLabs');
+        if (res?.status === 401) throw new Error('مفتاح ElevenLabs غير صالح');
+        if (res?.status === 402 || /paid|subscription/i.test(st)) throw new Error('هذا الصوت يتطلب خطة مدفوعة');
+        throw new Error('HTTP ' + (res?.status ?? '?') + (st ? ' ' + st.slice(0, 60) : ''));
+      }
       const b = Buffer.from(await res.arrayBuffer());
       if (!isMp3(b)) throw new Error('رد ليس MP3 (' + b.length + 'B)');
       bufs.push(b);

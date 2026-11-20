@@ -33,6 +33,9 @@ export const DIALOGUE_LANGS: DialogueLang[] = [
   { id: 'fa', flag: '🇮🇷', name: 'الفارسية', instruction: 'به فارسی روان، طبیعی و گیرا، آماده برای گویندگی حرفهای.' }
 ];
 
+/** سرعة الإلقاء التقريبية (كلمة/ثانية) لتحويل المدة المطلوبة إلى عدد كلمات وبالعكس */
+export const DIALOGUE_WORDS_PER_SEC = 2.4;
+
 export function getDialectInstruction(id: string): string {
   const item = DIALOGUE_LANGS.find((l) => l.id === id);
   return (item && item.instruction) || '';

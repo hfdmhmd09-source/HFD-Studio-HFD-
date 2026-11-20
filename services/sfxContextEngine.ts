@@ -45,6 +45,7 @@ export interface SfxCue {
   triggerSentence?: string;
   timeOffsetRatio: number;      // 0.0 to 1.0 within total duration
   timeOffsetSeconds?: number;   // Calculated exact seconds
+  realTime?: boolean;           // true = الزمن من الترجمة الفعلية (لا يُحوَّل بحسب الكلام)
   volume?: number;              // 0.15 to 0.35 (subtle studio mix level)
   durationSeconds?: number;     // 1.0 to 3.0s
 }
@@ -265,9 +266,11 @@ ${sentences.map((s, idx) => `[${idx}] "${s}"`).join('\n')}
 
             // Calculate precise timing: from SRT or proportionate character progress
             let timeInSeconds = 0;
+            let realTime = false;
             const srtIdx = srtIndexOf[sIdx] ?? sIdx;
             if (srtEntries.length > srtIdx && srtEntries[srtIdx]) {
               timeInSeconds = Math.max(0.1, srtEntries[srtIdx].start + 0.15);
+              realTime = true;
             } else {
               // Calculate from sentence index
               let prefixChars = 0;
@@ -288,6 +291,7 @@ ${sentences.map((s, idx) => `[${idx}] "${s}"`).join('\n')}
               triggerSentence: sentences[sIdx],
               timeOffsetRatio: Math.max(0.04, Math.min(0.92, timeInSeconds / Math.max(1, totalDurationSeconds))),
               timeOffsetSeconds: Number(timeInSeconds.toFixed(2)),
+              realTime,
               volume: mood === 'tension' ? 0.26 : mood === 'enthusiastic' ? 0.25 : 0.22,
               durationSeconds: soundType === 'applause' ? 2.5 : soundType === 'nature' ? 2.8 : 1.8
             });

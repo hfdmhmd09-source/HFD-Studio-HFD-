@@ -4,8 +4,9 @@ import { androidVoiceEngine } from '../services/androidVoiceEngine';
 import { translations, Language } from '../services/translations';
 import { DIALOGUE_LANGS } from '../services/dialogueLangs';
 import { DIALOGUE_PRESETS } from '../services/dialoguePresets';
-import { saveText } from '../services/textBackupStore';
-import { ToolbarRow, WalletPanel, readDraft, saveDraft } from './DialogueExtras';
+import { saveText, updateText } from '../services/textBackupStore';
+import { ToolbarRow, WalletPanel, ResultPanel, readDraft, saveDraft, DLG_ENGINES, DLG_LENS, readDlgEngine, saveDlgEngine, readDlgLen, saveDlgLen, DlgEngine, DlgResult } from './DialogueExtras';
+import { useAwake } from '../services/keepAwake';
 
 interface DialogueComposerModalProps {
   isOpen: boolean;
@@ -34,9 +35,10 @@ export const DialogueComposerModal: React.FC<DialogueComposerModalProps> = ({
   const [rev, setRev] = useState<string>('0');
   const [isGenerating, setIsGenerating] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
-  const [engine, setEngine] = useState<'auto' | 'gemini'>(() => {
-    try { return localStorage.getItem('hfd_dlg_engine') === 'gemini' ? 'gemini' : 'auto'; } catch { return 'auto'; }
-  });
+  const [engine, setEngine] = useState<DlgEngine>(readDlgEngine);
+  const [secs, setSecs] = useState<number>(readDlgLen);
+  const [result, setResult] = useState<DlgResult | null>(null);
+  const [flash, setFlash] = useState<boolean>(false);
   const [elapsed, setElapsed] = useState<number>(0);
   const abortRef = useRef<AbortController | null>(null);
 
@@ -57,6 +59,7 @@ export const DialogueComposerModal: React.FC<DialogueComposerModalProps> = ({
     return () => clearTimeout(tm);
   }, [idea, dialect]);
 
+  useAwake(isGenerating);
   if (!isOpen) return null;
 
   const t = translations[lang] || translations.ar;
@@ -67,22 +70,29 @@ export const DialogueComposerModal: React.FC<DialogueComposerModalProps> = ({
     return { id: p.id, title: p.emoji + ' ' + L.title, badge: L.badge, text: L.text };
   });
 
-  const handleGenerate = async () => {
+  const handleGenerate = async (mode: 'new' | 'again' | 'shorter' | 'longer' = 'new') => {
     if (!idea.trim()) {
       setError(lang === 'ar' ? 'يرجى كتابة فكرة أو اختيار أحد النماذج الجاهزة.' : 'Please write a topic or pick a preset idea.');
       return;
     }
-
+    const base = mode !== 'new' && result?.text.trim() ? result.text : '';
     const ctrl = new AbortController();
     abortRef.current = ctrl;
     setIsGenerating(true);
     setError(null);
+    let meta: { source: string; ms: number } = { source: '', ms: 0 };
     try {
-      const generated = await androidVoiceEngine.generateDialogueFromIdea(idea, dialect as any, { engine, signal: ctrl.signal });
+      const generated = await androidVoiceEngine.generateDialogueFromIdea(idea, dialect as any, {
+        engine,
+        signal: ctrl.signal,
+        seconds: secs,
+        refine: base ? { text: base, mode: mode as 'again' | 'shorter' | 'longer' } : undefined,
+        onMeta: (m) => { meta = m; }
+      });
       if (ctrl.signal.aborted) return;
-      saveText(generated, 'manual', 'حوار: ' + idea.trim().slice(0, 60)).catch(() => {});
-      onInsertScript(generated);
-      onClose();
+      const item = await saveText(generated, 'manual', 'حوار: ' + idea.trim().slice(0, 60), { idea: idea.trim(), dialect, src: meta.source }).catch(() => null);
+      setResult({ text: generated, source: meta.source, ms: meta.ms, savedId: item?.id || '', dirty: false });
+      setRev(String(Date.now()));
     } catch (err: any) {
       if (ctrl.signal.aborted) return;
       setError(err?.message || (lang === 'ar' ? 'حدث خطأ أثناء تأليف الحوار، يرجى المحاولة ثانية.' : 'Error composing dialogue.'));
@@ -92,12 +102,29 @@ export const DialogueComposerModal: React.FC<DialogueComposerModalProps> = ({
   };
 
   const stopGenerate = () => { abortRef.current?.abort(); abortRef.current = null; setIsGenerating(false); };
-  const handleClose = () => { stopGenerate(); onClose(); };
-  const pickEngine = (e: 'auto' | 'gemini') => {
-    setEngine(e);
-    try { localStorage.setItem('hfd_dlg_engine', e); } catch { /* ignore */ }
+  const flushEdits = () => { if (result?.dirty && result.savedId) updateText(result.savedId, { text: result.text }).catch(() => {}); };
+  const handleClose = () => { stopGenerate(); flushEdits(); setResult(null); onClose(); };
+  const insertResult = () => {
+    if (!result?.text.trim()) return;
+    flushEdits();
+    onInsertScript(result.text);
+    setResult(null);
+    onClose();
   };
-
+  const saveResult = async () => {
+    if (!result) return;
+    if (result.savedId) await updateText(result.savedId, { text: result.text });
+    else {
+      const item = await saveText(result.text, 'manual', 'حوار: ' + idea.trim().slice(0, 60), { idea: idea.trim(), dialect, src: result.source }).catch(() => null);
+      if (item) setResult({ ...result, savedId: item.id, dirty: false });
+    }
+    setResult((r) => (r ? { ...r, dirty: false } : r));
+    setRev(String(Date.now()));
+    setFlash(true);
+    setTimeout(() => setFlash(false), 1400);
+  };
+  const pickEngine = (e: DlgEngine) => { setEngine(e); saveDlgEngine(e); };
+  const pickLen = (n: number) => { setSecs(n); saveDlgLen(n); };
 
   const ar = lang === 'ar';
   const isWallet = view === 'wallet';
@@ -159,12 +186,28 @@ export const DialogueComposerModal: React.FC<DialogueComposerModalProps> = ({
                 setRev(String(Date.now()));
               }}
             />
+          ) : result ? (
+            <ResultPanel
+              ar={ar}
+              isDarkMode={isDarkMode}
+              res={result}
+              busy={isGenerating}
+              elapsed={elapsed}
+              error={error}
+              flash={flash}
+              onText={(v) => setResult((r) => (r ? { ...r, text: v, dirty: true } : r))}
+              onInsert={insertResult}
+              onSave={saveResult}
+              onRegen={(m) => handleGenerate(m)}
+              onStop={stopGenerate}
+              onBack={() => { flushEdits(); setResult(null); setError(null); }}
+            />
           ) : (
             <>
               {/* 1) الفكرة + أدوات الحفظ */}
               <div className="space-y-2">
                 <div className="flex items-center justify-between gap-2">
-                  <label className={`text-xs font-bold truncate min-w-0 ${isDarkMode ? 'text-slate-300' : 'text-slate-700'}`}>
+                  <label className={`text-xs font-bold leading-snug min-w-0 ${isDarkMode ? 'text-slate-300' : 'text-slate-700'}`}>
                     {ar ? 'الفكرة أو تفاصيل السيناريو:' : 'Topic idea or prompt:'}
                   </label>
                   <ToolbarRow
@@ -308,6 +351,47 @@ export const DialogueComposerModal: React.FC<DialogueComposerModalProps> = ({
                 )}
               </div>
 
+              {/* 4) المحرّك والطول */}
+              <div className={`rounded-2xl border p-3 space-y-2.5 ${card}`}>
+                <div className="space-y-1.5">
+                  <span className={`text-[11px] font-extrabold ${isDarkMode ? 'text-slate-300' : 'text-slate-700'}`}>{ar ? 'المحرّك' : 'Engine'}</span>
+                  <div role="group" aria-label={ar ? 'محرّك التأليف' : 'Engine'} className="grid grid-cols-2 gap-1">
+                    {DLG_ENGINES.map((e) => (
+                      <button
+                        key={e.id}
+                        type="button"
+                        disabled={isGenerating}
+                        title={ar ? e.hint : e.hintEn}
+                        onClick={() => pickEngine(e.id)}
+                        className={`h-8 px-1 rounded-lg border text-[10px] font-black truncate transition-all active:scale-95 disabled:opacity-60 ${
+                          engine === e.id ? 'bg-blue-600 border-blue-400 text-white' : (isDarkMode ? 'bg-slate-800/90 border-slate-700 text-slate-300' : 'bg-slate-100 border-slate-200 text-slate-600')
+                        }`}
+                      >
+                        {ar ? e.ar : e.en}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+                <div className="space-y-1.5">
+                  <span className={`text-[11px] font-extrabold ${isDarkMode ? 'text-slate-300' : 'text-slate-700'}`}>{ar ? 'الطول المطلوب (ثوانٍ)' : 'Target length (s)'}</span>
+                  <div role="group" aria-label={ar ? 'الطول المطلوب' : 'Length'} className="grid grid-cols-5 gap-1">
+                    {DLG_LENS.map((n) => (
+                      <button
+                        key={n}
+                        type="button"
+                        disabled={isGenerating}
+                        onClick={() => pickLen(n)}
+                        className={`h-8 px-1 rounded-lg border text-[10px] font-black transition-all active:scale-95 disabled:opacity-60 ${
+                          secs === n ? 'bg-blue-600 border-blue-400 text-white' : (isDarkMode ? 'bg-slate-800/90 border-slate-700 text-slate-300' : 'bg-slate-100 border-slate-200 text-slate-600')
+                        }`}
+                      >
+                        {n === 0 ? (ar ? 'حر' : 'Free') : n}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              </div>
+
               {/* Error */}
               {error && (
                 <div className={`p-3 rounded-xl text-xs font-bold border ${
@@ -323,32 +407,14 @@ export const DialogueComposerModal: React.FC<DialogueComposerModalProps> = ({
         {/* Footer */}
         <div className={`flex items-center justify-between gap-2 px-4 py-2 border-t shrink-0 ${
           isDarkMode ? 'border-slate-800 bg-slate-900/90' : 'border-slate-100 bg-slate-50/90'
-        } ${isWallet ? 'hidden' : ''}`}>
-          <div
-            role="group"
-            aria-label={ar ? 'محرّك التأليف' : 'Engine'}
-            className={`flex items-center rounded-xl border p-0.5 text-[10px] font-black ${isDarkMode ? 'border-slate-700 bg-slate-800/50' : 'border-slate-200 bg-white'}`}
-          >
-            {([['auto', ar ? 'تلقائي مجاني' : 'Auto free'], ['gemini', 'Gemini']] as const).map(([id, label]) => (
-              <button
-                key={id}
-                type="button"
-                disabled={isGenerating}
-                onClick={() => pickEngine(id)}
-                title={id === 'auto' ? (ar ? 'مجاني أولاً ثم Gemini احتياطاً' : 'Free first, Gemini as backup') : (ar ? 'Gemini فقط (يستهلك الحصة)' : 'Gemini only (uses quota)')}
-                className={`px-2.5 py-1.5 rounded-lg transition-all disabled:opacity-60 ${engine === id ? 'bg-blue-600 text-white' : (isDarkMode ? 'text-slate-300' : 'text-slate-600')}`}
-              >
-                {label}
-              </button>
-            ))}
-          </div>
-          <div className="flex items-center gap-2 ms-auto">
+        } ${isWallet || result ? 'hidden' : ''}`}>
+          <div className="flex items-center gap-2 w-full">
             {!isWallet && (
               <button
                 type="button"
-                onClick={isGenerating ? stopGenerate : handleGenerate}
+                onClick={isGenerating ? stopGenerate : () => handleGenerate('new')}
                 disabled={!isGenerating && !idea.trim()}
-                className={`px-4 py-2 rounded-xl bg-gradient-to-r text-white text-xs font-black flex items-center gap-2 shadow-lg active:scale-95 transition-all disabled:opacity-50 disabled:cursor-not-allowed ${
+                className={`flex-1 justify-center px-4 py-2 rounded-xl bg-gradient-to-r text-white text-xs font-black flex items-center gap-2 shadow-lg active:scale-95 transition-all disabled:opacity-50 disabled:cursor-not-allowed ${
                   isGenerating
                     ? 'from-rose-600 to-red-600 shadow-rose-600/30'
                     : 'from-blue-600 via-indigo-600 to-blue-700 hover:from-blue-500 hover:to-indigo-600 shadow-blue-600/30'

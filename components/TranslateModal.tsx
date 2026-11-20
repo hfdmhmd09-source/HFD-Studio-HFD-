@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { X, Languages, Square } from 'lucide-react';
+import { useAwake } from '../services/keepAwake';
 import { androidVoiceEngine } from '../services/androidVoiceEngine';
 import { saveText } from '../services/textBackupStore';
 import { TrEngineChips } from './TrEngineChips';
@@ -61,6 +62,7 @@ export const TranslateModal: React.FC<Props> = ({ isOpen, onClose, lang, isDarkM
   }, [busy]);
   useEffect(() => () => { runRef.current++; cancelTyped(); }, []);
 
+  useAwake(busy);
   if (!isOpen) return null;
 
   const card = isDarkMode ? 'bg-slate-900 border-slate-700 text-slate-100' : 'bg-white border-slate-200 text-slate-900';

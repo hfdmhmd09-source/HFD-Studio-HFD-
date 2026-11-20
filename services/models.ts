@@ -13,9 +13,9 @@ export const MODELS = {
   tts: 'gemini-3.8-flash-tts',
 };
 
-export async function generateWithFallback(ai: any, params: any) {
+export async function generateWithFallback(ai: any, params: any, maxModels: number = TEXT_MODEL_CHAIN.length) {
   let lastErr: any;
-  for (const model of TEXT_MODEL_CHAIN) {
+  for (const model of TEXT_MODEL_CHAIN.slice(0, Math.max(1, maxModels))) {
     try {
       return await ai.models.generateContent({ ...params, model });
     } catch (e: any) {

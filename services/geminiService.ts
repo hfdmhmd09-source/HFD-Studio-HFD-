@@ -594,12 +594,11 @@ ${performanceNote}
         return;
       }
 
-      if (signal) {
-        signal.addEventListener('abort', () => {
-          if ('speechSynthesis' in window) window.speechSynthesis.cancel();
-          reject(new DOMException('Aborted by user', 'AbortError'));
-        });
-      }
+      const onAbort = () => {
+        if ('speechSynthesis' in window) window.speechSynthesis.cancel();
+        reject(new DOMException('Aborted by user', 'AbortError'));
+      };
+      signal?.addEventListener('abort', onAbort, { once: true });
 
       // Create a pleasant synthetic audio tone + speech synth trigger
       if ('speechSynthesis' in window) {
@@ -631,13 +630,16 @@ ${performanceNote}
 
         window.speechSynthesis.speak(utterance);
         const blob = audioBufferToWav(buffer);
+        signal?.removeEventListener('abort', onAbort);
         resolve(URL.createObjectURL(blob));
       } else {
         // Fallback silent WAV
         const AudioContextClass = (window as any).AudioContext || (window as any).webkitAudioContext;
         const ctx = new AudioContextClass();
         const buffer = ctx.createBuffer(1, ctx.sampleRate * 2, ctx.sampleRate);
+        try { ctx.close(); } catch { /* ignore */ }
         const blob = audioBufferToWav(buffer);
+        signal?.removeEventListener('abort', onAbort);
         resolve(URL.createObjectURL(blob));
       }
     });

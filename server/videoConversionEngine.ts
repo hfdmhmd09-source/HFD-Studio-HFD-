@@ -17,6 +17,16 @@ export class VideoConversionEngine {
     return 'ffmpeg';
   }
 
+  // هل في الملف مسار صوت؟ (عند تعذّر الفحص نفترض نعم: التصدير يضم الصوت دائماً)
+  private hasAudio(p: string): Promise<boolean> {
+    const fp = fs.existsSync('/usr/bin/ffprobe') ? '/usr/bin/ffprobe' : 'ffprobe';
+    return new Promise((res) => {
+      try {
+        execFile(fp, ['-v', 'error', '-select_streams', 'a', '-show_entries', 'stream=codec_type', '-of', 'csv=p=0', p], { timeout: 30000 }, (e, out) => res(e ? true : /audio/.test(String(out))));
+      } catch { res(true); }
+    });
+  }
+
   /**
    * Converts any raw video buffer (WebM, VP8, VP9, etc.) into true MP4 (H.264 + AAC)
    */
@@ -34,6 +44,11 @@ export class VideoConversionEngine {
 
       // 2. Execute ffmpeg transcoding with strict MP4 H.264 + AAC parameters
       const ffmpegPath = this.getFfmpegPath();
+      // مسجّل المتصفح يُخرج إطارات متفرقة (مسار الفيديو قد يكون أقصر بكثير من الصوت) فيظهر الزمن الكلي خطأً وترفضه برامج المونتاج.
+      // الحل: معدل إطارات ثابت 30 + مدّ آخر إطار حتى نهاية الصوت، فيتساوى طول المسارين والحاوية.
+      const withAudio = await this.hasAudio(inputPath);
+      const vfArgs = withAudio ? ['-vf', 'fps=30,tpad=stop_mode=clone:stop_duration=3600', '-r', '30'] : ['-vf', 'fps=30', '-r', '30'];
+      const tailArgs = withAudio ? ['-af', 'aresample=async=1:first_pts=0', '-shortest'] : [];
       const primaryArgs = [
         '-fflags', '+genpts',
         '-analyzeduration', '100M',
@@ -41,6 +56,7 @@ export class VideoConversionEngine {
         '-i', inputPath,
         '-map', '0:v:0',
         '-map', '0:a:0?',
+        ...vfArgs,
         '-c:v', 'libx264',
         '-preset', 'veryfast',
         '-crf', '20',
@@ -51,6 +67,7 @@ export class VideoConversionEngine {
         '-b:a', '192k',
         '-ar', '44100',
         '-ac', '2',
+        ...tailArgs,
         '-max_muxing_queue_size', '4096',
         '-movflags', '+faststart',
         outputPath,

@@ -12,6 +12,8 @@ export type SavedText = {
   createdAt: number;
   chars: number;
   words: number;
+  /** للحوارات المولَّدة: الفكرة واللغة والمصدر لإعادة التوليد بالإعدادات نفسها */
+  meta?: { idea: string; dialect: string; src?: string };
 };
 
 const DB_NAME = 'hfd-text-backups';
@@ -65,7 +67,7 @@ export async function listTexts(): Promise<SavedText[]> {
   }
 }
 
-export async function saveText(text: string, kind: 'manual' | 'auto', title?: string): Promise<SavedText | null> {
+export async function saveText(text: string, kind: 'manual' | 'auto', title?: string, meta?: SavedText['meta']): Promise<SavedText | null> {
   const clean = text || '';
   if (!clean.trim()) return null;
   try {
@@ -80,6 +82,7 @@ export async function saveText(text: string, kind: 'manual' | 'auto', title?: st
       createdAt: Date.now(),
       chars: clean.length,
       words: clean.trim().split(/\s+/).length,
+      ...(meta ? { meta } : {}),
     };
     const db = await openDb();
     const tx = db.transaction(STORE, 'readwrite');
@@ -109,6 +112,28 @@ export async function deleteText(id: string): Promise<void> {
     db.close();
   } catch (e) {
     console.warn('textBackupStore.deleteText failed', e);
+  }
+}
+
+/** تعديل عنوان/نص عنصر محفوظ (إعادة تسمية أو حفظ تعديل يدوي) */
+export async function updateText(id: string, patch: { title?: string; text?: string }): Promise<void> {
+  try {
+    const db = await openDb();
+    const store = db.transaction(STORE, 'readwrite').objectStore(STORE);
+    const cur = (await reqToPromise(store.get(id))) as SavedText | undefined;
+    if (cur) {
+      const text = typeof patch.text === 'string' ? patch.text : cur.text;
+      await reqToPromise(store.put({
+        ...cur,
+        title: typeof patch.title === 'string' && patch.title.trim() ? patch.title.trim() : cur.title,
+        text,
+        chars: text.length,
+        words: text.trim() ? text.trim().split(/\s+/).length : 0,
+      }));
+    }
+    db.close();
+  } catch (e) {
+    console.warn('textBackupStore.updateText failed', e);
   }
 }
 

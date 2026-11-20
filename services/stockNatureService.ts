@@ -104,8 +104,8 @@ export function detectMotionQuery(arabicText: string, category: 'nature' | 'isla
 
 /** يعيد رابط الفيديو للمشاهد المحفوظة (الرابط لا يُحفظ؛ stockId يكفي والخادم يعيد التنزيل إن فُقد الملف) */
 export function restoreStockVideos<T extends { stockId?: string; genSource?: string; videoUrl?: string }>(items: T[]): T[] {
-  return (items || []).map((s) => (s && s.genSource === 'video' && s.stockId && /^\d+$/.test(s.stockId) && !s.videoUrl
-    ? { ...s, videoUrl: `/api/stock-video/file/${s.stockId}.mp4` } : s));
+  return (items || []).map((s) => (s && s.genSource === 'video' && s.stockId && /^(\d+|ai_[a-f0-9]{16})$/.test(s.stockId) && !s.videoUrl
+    ? { ...s, videoUrl: s.stockId.startsWith('ai_') ? `/api/ai-video/file/${s.stockId}.mp4` : `/api/stock-video/file/${s.stockId}.mp4` } : s));
 }
 
 /** يجلب فيديو قصيراً من الخادم (Pixabay) ويعيد رابطاً من نفس النطاق */

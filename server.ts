@@ -11,6 +11,7 @@ import { imageProxyEngine } from './server/imageProxyEngine';
 import { videoConversionEngine, convertAudioCompressed } from './server/videoConversionEngine';
 import { stockImageEngine } from './server/stockImageEngine';
 import { registerStockVideoRoutes } from './server/stockVideoEngine';
+import { registerAiVideoRoutes } from './server/aiVideoEngine';
 import { registerOccasionRoutes } from './server/occasionEngine';
 import { userKeys, requireGemini, getKey, needKey } from './server/userKeys';
 import { registerFluxRoutes } from './server/fluxEngine';
@@ -21,7 +22,9 @@ import { registerEdgeTtsRoutes } from './server/ttsEdge';
 import { registerDialogueRoutes } from './server/dialogueCompose';
 import { registerTranslateLlmRoutes } from './server/translateLlm';
 import { registerSocialMetaRoutes } from './server/socialMeta';
+import { registerHookRoutes } from './server/hookSuggest';
 import { registerCfCheck } from './server/cfCheck';
+import { registerAsrRoutes } from './server/asrWords';
 import { registerSrvCheck } from './server/srvCheck';
 import { TEXT_MODEL_CHAIN } from './services/models';
 import { gatedAI, geminiUsage, blockedUntil, quotaMessage } from './server/geminiGate';
@@ -70,6 +73,24 @@ function rateLimit(max: number, windowMs: number) {
   };
 }
 
+// سقف التحويلات الثقيلة المتزامنة (ffmpeg): عند الامتلاء يُرفض الطلب فوراً بدل إرهاق المعالج
+const heavyActive = new Map<string, number>();
+function limitConcurrent(group: string, max: number) {
+  return (_req: Request, res: Response, next: () => void) => {
+    const n = heavyActive.get(group) || 0;
+    if (n >= max) {
+      res.setHeader('Retry-After', '10');
+      return res.status(503).json({ success: false, error: 'الخادم مشغول بتحويلات أخرى الآن، أعد المحاولة بعد لحظات', busy: true });
+    }
+    heavyActive.set(group, n + 1);
+    let freed = false;
+    const free = () => { if (!freed) { freed = true; heavyActive.set(group, Math.max(0, (heavyActive.get(group) || 1) - 1)); } };
+    res.on('close', free);
+    res.on('finish', free);
+    next();
+  };
+}
+
 async function startServer() {
   const app = express();
   const gem = () => gatedAI(getKey('gemini'));
@@ -79,22 +100,26 @@ async function startServer() {
   const portFromArg = portArgIndex !== -1 ? parseInt(process.argv[portArgIndex + 1], 10) : null;
   const PORT = portFromArg || parseInt(process.env.PORT || '3000', 10) || 3000;
 
+  app.use((_req: Request, res: Response, next: () => void) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    next();
+  });
   app.use(express.json({ limit: '20mb' }));
-  app.use(express.raw({ type: ['video/*', 'application/octet-stream'], limit: '300mb' }));
+  app.use(express.raw({ type: ['video/*', 'application/octet-stream'], limit: '150mb' }));
   app.use(userKeys);
-  app.use(['/api/gemini', '/api/storyboard-decompose', '/api/storyboard-reanalyze', '/api/generate-scenes', '/api/generate-single-scene'], requireGemini);
+  app.use(['/api/gemini', '/api/storyboard-decompose', '/api/storyboard-reanalyze'], requireGemini);
 
   app.set('trust proxy', 1);
   app.use('/api/gemini', rateLimit(240, 60000));
   app.use('/api/transcribe-url', rateLimit(15, 60000));
   app.use('/api/translate-free', rateLimit(90, 60000));
   app.use('/api/stock-image', rateLimit(60, 60000));
-  app.use('/api/generate-scenes', rateLimit(30, 60000));
-  app.use('/api/generate-single-scene', rateLimit(60, 60000));
   app.use('/api/storyboard-decompose', rateLimit(30, 60000));
   app.use('/api/storyboard-reanalyze', rateLimit(30, 60000));
   app.use('/api/convert-to-mp4', rateLimit(10, 60000));
   app.use('/api/convert-to-audio', rateLimit(20, 60000));
+  app.use(['/api/convert-to-mp4', '/api/convert-to-audio'], limitConcurrent('convert', 2));
 
   // Health check endpoint
   app.get('/api/health', (_req: Request, res: Response) => {
@@ -252,9 +277,9 @@ async function startServer() {
         return res.status(429).json({ error: quotaMessage(getKey('gemini'), model), exhausted: true });
       }
       if (/API key not valid|API_KEY_INVALID/i.test(lastMsg)) return needKey(res, 'gemini', true);
-      return res.status(lastStatus || 500).json({ error: lastMsg || 'Gemini error' });
+      return res.status(lastStatus || 500).json({ error: (lastMsg || 'Gemini error').slice(0, 300) });
     } catch (e: any) {
-      return res.status(e?.status || 500).json({ error: String(e?.message || e), exhausted: !!e?.exhausted });
+      return res.status(e?.status || 500).json({ error: String(e?.message || e).slice(0, 300), exhausted: !!e?.exhausted });
     }
   });
 
@@ -367,70 +392,11 @@ async function startServer() {
     }
   });
 
-  // Reverse Image Proxy Endpoint for 9:16 Scene Image Generation
-  app.post('/api/generate-scenes', async (req: Request, res: Response) => {
-    try {
-      const { sentences, existingScenes } = req.body || {};
-      if (!Array.isArray(sentences) || sentences.length === 0) {
-        return res.status(400).json({
-          success: false,
-          error: 'يرجى تقديم مصفوفة نصوص المشاهد.'
-        });
-      }
-
-      console.log(`[Reverse Image Proxy] Processing ${sentences.length} scenes via server proxy...`);
-      const scenes = await imageProxyEngine.processSceneSequence(sentences, existingScenes);
-      return res.json({
-        success: true,
-        scenes
-      });
-    } catch (err: any) {
-      console.warn('[Reverse Image Proxy Error Notice]:', err?.message || err);
-      return res.status(500).json({
-        success: false,
-        error: 'تعذر معالجة بعض المشاهد عبر الخادم الوسيط'
-      });
-    }
-  });
-
-  // Single Scene Image Generation (Sequential Loop Endpoint)
-  app.post('/api/generate-single-scene', async (req: Request, res: Response) => {
-    try {
-      const { sentence, sceneIndex, cinematicPrompt, timeRange, startSec, endSec, visualTheme } = req.body || {};
-      if (!sentence || typeof sentence !== 'string') {
-        return res.status(400).json({
-          success: false,
-          error: 'يرجى تقديم نص المشهد.'
-        });
-      }
-
-      const idx = typeof sceneIndex === 'number' ? sceneIndex : 1;
-      console.log(`[Nano Banana Image Engine] Generating single scene #${idx} (${timeRange || '15s'})...`);
-      const scene = await imageProxyEngine.generateSingleScene(
-        sentence,
-        idx,
-        cinematicPrompt,
-        timeRange,
-        startSec,
-        endSec,
-        visualTheme
-      );
-      return res.json({
-        success: true,
-        scene
-      });
-    } catch (err: any) {
-      console.warn('[Single Scene Error Notice]:', err?.message || err);
-      return res.status(500).json({
-        success: false,
-        error: 'تعذر توليد صورة هذا المشهد'
-      });
-    }
-  });
-
   app.use('/api/stock-video', rateLimit(60, 60000));
   app.use('/api/occasion-images', rateLimit(60, 60000));
   app.use('/api/img-proxy', rateLimit(120, 60000));
+  app.use('/api/ai-video', rateLimit(6, 60000));
+  registerAiVideoRoutes(app);
   registerStockVideoRoutes(app);
   registerOccasionRoutes(app);
   registerFluxRoutes(app);
@@ -447,7 +413,11 @@ async function startServer() {
   registerTranslateLlmRoutes(app);
   app.use('/api/social-meta', rateLimit(20, 60000));
   registerSocialMetaRoutes(app);
+  app.use('/api/hook-suggest', rateLimit(20, 60000));
+  registerHookRoutes(app);
   registerCfCheck(app);
+  app.use('/api/asr-words', rateLimit(30, 60000));
+  registerAsrRoutes(app);
   registerSrvCheck(app);
 
   // Stock Nature Image Endpoint (Pexels + Wikimedia Commons Fallback)

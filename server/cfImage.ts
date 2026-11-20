@@ -3,18 +3,20 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
-import { getKey } from './userKeys';
+import { getKey, reqAspect } from './userKeys';
+import { ASPECT_COMP } from '../services/aspects';
 
 const MODEL = '@cf/black-forest-labs/flux-1-schnell';
 export const CF_GAP_MS = 600;
 const NEURON_EST = 173; // مقيس: ≈173 Neuron لصورة 720×1280 (9 صور = 1.56k)
 const VOICE_NEURON_PER_SEC = 23 / 60; // مقيس: ≈23 Neuron لدقيقة صوت MeloTTS
+const ASR_NEURON_PER_SEC = 46.63 / 60; // Whisper large-v3-turbo: 46.63 Neuron لدقيقة صوت (تسعير Cloudflare)
 const DAILY_LIMIT = 10000;
 const WARN_AT = 9000;
 const MIN_BYTES = 4 * 1024;
 const FILE = path.join(os.tmpdir(), 'hfd_cf_state.json');
 
-type Counts = { images: number; neurons: number; failed: number; voiceSec?: number };
+type Counts = { images: number; neurons: number; failed: number; voiceSec?: number; asrSec?: number };
 type State = { day: string; counts: Record<string, Counts>; blocks: Record<string, number> };
 
 const utcDay = (t: number = Date.now()) => new Date(t).toISOString().slice(0, 10);
@@ -63,7 +65,7 @@ export function cfUsage() {
   const k = S.counts[id] || zero();
   const until = S.blocks[id] || 0;
   const voiceSec = k.voiceSec || 0;
-  const neurons = Math.round(k.images * NEURON_EST + voiceSec * VOICE_NEURON_PER_SEC); // الحساب من الأعداد لا من تراكم تقديري
+  const neurons = Math.round(k.images * NEURON_EST + voiceSec * VOICE_NEURON_PER_SEC + (k.asrSec || 0) * ASR_NEURON_PER_SEC); // الحساب من الأعداد لا من تراكم تقديري
   return {
     hasKey: !!c, id: c?.id || '', day: S.day, images: k.images, voiceSec: Math.round(voiceSec), neurons, failed: k.failed, limit: DAILY_LIMIT,
     imageCost: NEURON_EST, voiceCostPerMin: Math.round(VOICE_NEURON_PER_SEC * 60),
@@ -89,6 +91,25 @@ export function cfAddVoice(b: Buffer): void {
   rollDay();
   const k = (S.counts[c.id] ||= zero());
   k.voiceSec = (k.voiceSec || 0) + sec;
+  save();
+}
+
+/** يضيف مدة تفريغ Whisper (ثوانٍ) إلى عدّاد اليوم */
+export function cfAddAsr(sec: number): void {
+  const c = cfCreds();
+  if (!c || !(sec > 0)) return;
+  rollDay();
+  const k = (S.counts[c.id] ||= zero());
+  k.asrSec = (k.asrSec || 0) + sec;
+  save();
+}
+
+/** يحجب Cloudflare مؤقتاً: حتى منتصف الليل UTC عند نفاد الحصة اليومية، وإلا دقيقة واحدة */
+export function cfBlock(daily: boolean): void {
+  const c = cfCreds();
+  if (!c) return;
+  rollDay();
+  S.blocks[c.id] = daily ? nextUtcMidnight() : Date.now() + 60_000;
   save();
 }
 
@@ -136,7 +157,8 @@ export async function cfGenerate(prompt: string, seed: number, log: (m: string) 
   const k = (S.counts[c.id] ||= zero());
   try {
     // النموذج يرفض الخصائص غير المعتمدة عنده (مثل seed أو الأبعاد): نُسقط ما تذكره رسالة الخطأ ونعيد، بدل افتراض قائمة ثابتة
-    const body: Record<string, unknown> = { prompt, steps: 4, seed, width: 720, height: 1280 };
+    const A = reqAspect();
+    const body: Record<string, unknown> = { prompt: `${prompt}, ${ASPECT_COMP[A.id] || ''}`.replace(/,\s*$/, ''), steps: 4, seed, width: A.w, height: A.h };
     let o = await call(c, body);
     for (let i = 0; i < 4 && !o.buf && o.status === 400; i++) {
       const bad = [...o.msg.matchAll(/'\/(\w+)'/g)].map((m) => m[1]).filter((k) => k !== 'prompt' && k in body);

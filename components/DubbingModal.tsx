@@ -1,5 +1,6 @@
 import React, { useState, useRef, useEffect } from 'react';
 import { X, Loader2 } from 'lucide-react';
+import { useAwake } from '../services/keepAwake';
 import { buildDub, countCalls, previewSeg, type Cache, type DubMode, type Ctl, type Pace } from '../services/dubAssemble';
 import { listProjects, saveProject, saveAudio, loadAudio, deleteProject, type DubProject } from '../services/dubStore';
 import { askConfirm } from '../services/confirmDialog';
@@ -64,6 +65,13 @@ export const DubbingModal: React.FC<{ isOpen: boolean; onClose: () => void; isDa
   const abortRef = useRef<AbortController | null>(null);
 
   const refresh = () => listProjects().then(setProjects);
+  const closeAsk = async () => {
+    if (busy) {
+      if (!(await askConfirm('العمل جارٍ. إغلاق النافذة يوقفه (ما اكتمل منه يبقى محفوظاً). إغلاق؟'))) return;
+      ctl.current.stop = true; abortRef.current?.abort();
+    }
+    onClose();
+  };
   useEffect(() => { if (isOpen) refresh(); }, [isOpen]);
   useEffect(() => {
     if (!isOpen || engine !== 'edge') return;
@@ -79,13 +87,14 @@ export const DubbingModal: React.FC<{ isOpen: boolean; onClose: () => void; isDa
     const t = setTimeout(() => { saveProject({ id: pid, title, url: input, target, voice, updated: 0, segs }).then(refresh); }, 1200);
     return () => clearTimeout(t);
   }, [pid, segs, voice, target, title]);
+  useAwake(busy || translating);
   if (!isOpen) return null;
 
-  const run = async (reuse = false) => {
+  const run = async (reuse = false, allow = false) => {
     const v = input.trim();
     if (busy || (!reuse && !v)) return;
     const reSrt = reuse ? segs.map((s, i) => `${i + 1}\n${ts(s.start)} --> ${ts(s.end)}\n${s.src}\n`).join('\n') : '';
-    if (reuse && !(await askConfirm(`سيُترجم النص الأصلي (${segs.length} مقطع) إلى اللغة المختارة بحوالي ${Math.ceil(segs.length / 15)} طلب Gemini. متابعة؟`))) return;
+    if (reuse && !(await askConfirm(`سيُترجم النص الأصلي (${segs.length} مقطع) إلى اللغة المختارة. المصادر المجانية أولاً، ولا يُستعمل Gemini إلا إن فشلت كلها (حتى ${Math.ceil(segs.length / 15)} طلب). متابعة؟`))) return;
     setBusy(true); setTranslating(true); setErr('');
     // إعادة الترجمة: لا تُمسح مقاطع المستخدم قبل نجاح الطلب (يفشل الطلب فتبقى تعديلاته)
     if (!reuse) { setSegs([]); setAudio(''); setFlags([]); cSeg.current = []; cChunk.current = []; setPid(''); }
@@ -95,12 +104,17 @@ export const DubbingModal: React.FC<{ isOpen: boolean; onClose: () => void; isDa
       const isUrl = /^https?:\/\//i.test(v);
       const r = await fetch('/api/dub-segments', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(reuse ? { srt: reSrt, target } : isUrl ? { url: v, target } : { srt: v, target }),
+        body: JSON.stringify(reuse ? { srt: reSrt, target } : isUrl ? { url: v, target, allowGemini: allow } : { srt: v, target }),
         signal: ac.signal
       });
       const raw = await r.text();
       let j: any = {};
       try { j = JSON.parse(raw); } catch {}
+      if (j.needsGemini) {
+        clearTimeout(to); abortRef.current = null; setBusy(false); setTranslating(false);
+        if (await askConfirm(`الفيديو بلا ترجمة جاهزة، وتفريغ صوته يحتاج Gemini: ${j.calls} طلب غالباً (حتى ${j.calls * 2} عند الإعادة) من حصتك. متابعة؟`)) return run(false, true);
+        return;
+      }
       if (!r.ok || !j.success) throw new Error(j.error || `رد غير متوقع من الخادم (${r.status}) ${raw.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').slice(0, 120)}`);
       setApprox(!!j.approx); setTitle(reuse ? title : j.title || (isUrl ? v : 'مشروع'));
       if (reuse) { setAudio(''); setFlags([]); cSeg.current = []; cChunk.current = []; }
@@ -200,7 +214,7 @@ export const DubbingModal: React.FC<{ isOpen: boolean; onClose: () => void; isDa
       <div className={`w-full sm:max-w-2xl h-[100dvh] flex flex-col border-x overflow-hidden ${dk ? 'bg-slate-900 text-slate-100 border-slate-700' : 'bg-white text-gray-900 border-gray-200'}`}>
         <div style={{ paddingTop: 'calc(env(safe-area-inset-top, 0px) + 8px)' }} className={`flex items-center justify-between px-4 pb-2 border-b ${dk ? 'border-slate-700' : 'border-gray-200'}`}>
           <div className="text-base font-black truncate whitespace-nowrap">🎙️ الدبلجة</div>
-          <button type="button" onClick={onClose} className="w-9 h-9 rounded-full flex items-center justify-center hover:bg-slate-500/20" aria-label="إغلاق"><X className="w-5 h-5" /></button>
+          <button type="button" onClick={closeAsk} className="w-9 h-9 rounded-full flex items-center justify-center hover:bg-slate-500/20" aria-label="إغلاق"><X className="w-5 h-5" /></button>
         </div>
 
         <div className="flex-1 overflow-y-auto overflow-x-hidden p-3 space-y-3" style={{ paddingBottom: 'max(12px, env(safe-area-inset-bottom))' }}>
@@ -264,7 +278,7 @@ export const DubbingModal: React.FC<{ isOpen: boolean; onClose: () => void; isDa
                   <button type="button" onClick={() => copy(segs.map((s) => s.tr).join('\n'))} title="نسخ النص" aria-label="نسخ النص" className={`${ghost} !min-h-[38px] text-[11px] px-0`}>📋 نص</button>
                   <button type="button" onClick={() => copy(srt)} title="نسخ SRT" aria-label="نسخ SRT" className={`${ghost} !min-h-[38px] text-[11px] px-0`}>📋 SRT</button>
                   <button type="button" onClick={() => { onInsert?.(segs.map((s) => s.tr).join('\n')); showToast?.('أُدرجت الترجمة في صندوق النص'); }} title="إدراج الترجمة في صندوق النص" aria-label="إدراج" className={`${ghost} !min-h-[38px] text-[11px] px-0`}>⤵ إدراج</button>
-                  <button type="button" onClick={() => run(true)} disabled={busy} title="ترجم للغة المختارة (يستهلك طلبات Gemini)" aria-label="ترجم للغة المختارة" className={`${ghost} !min-h-[38px] text-[11px] px-0`}>🔁 ترجم</button>
+                  <button type="button" onClick={() => run(true)} disabled={busy} title="ترجم للغة المختارة (مجاني أولاً، Gemini عند الفشل فقط)" aria-label="ترجم للغة المختارة" className={`${ghost} !min-h-[38px] text-[11px] px-0`}>🔁 ترجم</button>
                   <button type="button" onClick={() => exportProj({ title, url: input, target, voice, segs })} title="نسخة احتياطية" aria-label="نسخة احتياطية" className={`${ghost} !min-h-[38px] text-[11px] px-0`}>⬇ نسخة</button>
                 </div>
                 <div className="text-[10px] font-bold text-slate-400">تُحفظ التعديلات تلقائياً.</div>

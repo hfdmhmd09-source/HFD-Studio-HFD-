@@ -5,9 +5,11 @@
 // حماية كاملة ضد الحظر التلقائي والأوصاف الاحتياطية الثابتة
 // ============================================================================
 
-import { getKey } from './userKeys';
+import { getKey, reqAspect } from './userKeys';
+import { ASPECT_COMP } from '../services/aspects';
 import { GoogleGenAI } from '@google/genai';
 import { gatedAI } from './geminiGate';
+import { askJsonFreeFirst } from './freeLlm';
 import { TEXT_MODEL_CHAIN } from '../services/models';
 import { getDynamicSceneInterval } from '../services/storyboardTimingService';
 import { matchStem } from '../services/arabicMatch';
@@ -77,8 +79,7 @@ function getCleanSpeechWords(text: string): string[] {
   return cleaned.split(/\s+/).map((w) => w.trim()).filter(Boolean);
 }
 
-const REQUIRED_PROMPT_SUFFIX = 'historical cinematic, highly detailed photorealistic masterpiece, dramatic theatrical lighting, volumetric atmosphere, vertical studio composition, 8k resolution, award-winning photography, no text, no watermark, no logos, no modern objects';
-const STRICT_NEGATIVE_PARAM = 'no faces, no people, no women, no girls, no portrait, no humans, no modern digital artifacts, no modern clothes, no text, no watermark, no logos, deformed, blurry, low quality';
+const REQUIRED_PROMPT_SUFFIX = 'historical cinematic, highly detailed photorealistic masterpiece, dramatic theatrical lighting, volumetric atmosphere, studio composition, 8k resolution, award-winning photography, no text, no watermark, no logos, no modern objects';
 
 function sanitizeEnglishPrompt(prompt: string): string {
   let clean = prompt
@@ -101,15 +102,6 @@ function sanitizeEnglishPrompt(prompt: string): string {
     return `${clean}, ${REQUIRED_PROMPT_SUFFIX}`;
   }
   return clean;
-}
-
-function generateNonce(): string {
-  try {
-    if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
-      return crypto.randomUUID();
-    }
-  } catch {}
-  return `${Date.now()}-${Math.random().toString(36).substring(2, 11)}-${Math.floor(Math.random() * 1000000)}`;
 }
 
 function parseSrtToTimedEntries(srt?: string | null): { start: number; end: number; text: string }[] {
@@ -170,40 +162,14 @@ export class ImageProxyEngine {
    * 4. 'gemini-3.5-flash'
    * 5. 'gemini-3.5-flash-lite' (Lightweight backup)
    */
-  async callGeminiWithRetry(prompt: string, attemptCount: number = 5): Promise<string | null> {
-    const delays = [1500, 3000, 6000, 10000, 15000];
-    const models = TEXT_MODEL_CHAIN;
-    const maxAttempts = Math.min(attemptCount, models.length);
-
-    for (let attempt = 0; attempt < maxAttempts; attempt++) {
-      const ai = this.getAIClient();
-      if (!ai) return null;
-
-      const modelToUse = models[attempt] || 'gemini-3.8-flash';
-      try {
-        console.log(`[Gemini Storyboard] Defense line ${attempt + 1}/${maxAttempts} using ${modelToUse}...`);
-        const response = await ai.models.generateContent({
-          model: modelToUse,
-          contents: prompt,
-          config: {
-            responseMimeType: 'application/json'
-          }
-        });
-        const text = response.text?.trim();
-        if (text && text.length > 10) {
-          return text;
-        }
-      } catch (err: any) {
-        const errMsg = err?.message || String(err);
-        console.warn(`[Gemini Storyboard Defense Line ${attempt + 1} Notice (${modelToUse})]:`, errMsg);
-        if (attempt < maxAttempts - 1) {
-          const waitMs = delays[attempt] || 2000;
-          console.log(`[Gemini Storyboard] Switching to next fallback model in ${waitMs / 1000}s...`);
-          await new Promise((r) => setTimeout(r, waitMs));
-        }
-      }
+  async callGeminiWithRetry(prompt: string, _attemptCount: number = 5): Promise<string | null> {
+    // المجاني أولاً (Pollinations) ثم Gemini احتياطاً (نموذجان كحد أقصى، والمحجوب يُتخطّى فوراً بلا انتظار)
+    try {
+      const r = await askJsonFreeFirst(prompt, (o: any) => Array.isArray(o) && o.length > 0, { tag: 'storyboard-scenes', pollMs: 25000 });
+      return r.data ? JSON.stringify(r.data) : null;
+    } catch {
+      return null;
     }
-    return null;
   }
 
   /**
@@ -476,63 +442,7 @@ export class ImageProxyEngine {
       sceneDescription = openThematicConcepts[(indexOffset + textHash) % openThematicConcepts.length];
     }
 
-    return `cinematic vertical composition of ${sceneDescription}, ${selectedLight}, ${selectedEnv}, majestic award-winning photography, 8k resolution, vertical 9:16 portrait framework`;
-  }
-
-  /**
-   * Translates and enriches Arabic scene context into a focused 8K photographic prompt
-   */
-  async expandSentenceToPrompt(sentenceText: string, sceneIndex: number): Promise<string> {
-    const predefinedExpansion = this.translateArabicMetaphors(sentenceText);
-    if (predefinedExpansion) {
-      return predefinedExpansion;
-    }
-
-    if (Date.now() < this.geminiRateLimitCooldown) {
-      return this.synthesizeVisualPromptFromArabic(sentenceText, sceneIndex);
-    }
-
-    const ai = this.getAIClient();
-    if (ai) {
-      const expansionPrompt = `
-You are an expert cinematic art director at HFD Studio.
-Translate this Arabic voiceover scene into a single concise English visual prompt (~25 words) expressing its concrete or metaphorical objects.
-Do NOT default to manuscripts or candles or mountains unless explicitly stated.
-Strictly NO faces, NO human characters, NO women, NO girls, NO portraits, NO text, NO watermarks.
-
-Arabic Text (Scene ${sceneIndex}):
-"""
-${sentenceText}
-"""
-
-Output ONLY the English visual description:
-`;
-
-      try {
-        const response = await ai.models.generateContent({
-          model: TEXT_MODEL_CHAIN[0],
-          contents: expansionPrompt
-        });
-
-        const expanded = response.text?.trim();
-        if (
-          expanded &&
-          expanded.length > 15 &&
-          !expanded.toLowerCase().includes('girl') &&
-          !expanded.toLowerCase().includes('woman') &&
-          !expanded.toLowerCase().includes('female')
-        ) {
-          return expanded;
-        }
-      } catch (err: any) {
-        const errMsg = err?.message || String(err);
-        if (errMsg.includes('429') || errMsg.includes('RESOURCE_EXHAUSTED') || errMsg.includes('Quota exceeded')) {
-          this.geminiRateLimitCooldown = Date.now() + 65000;
-        }
-      }
-    }
-
-    return this.synthesizeVisualPromptFromArabic(sentenceText, sceneIndex);
+    return `cinematic ${ASPECT_COMP[reqAspect().id] || 'composition'} of ${sceneDescription}, ${selectedLight}, ${selectedEnv}, majestic award-winning photography, 8k resolution`;
   }
 
   /**
@@ -562,56 +472,6 @@ Output ONLY the English visual description:
     } catch {
       return null;
     }
-  }
-
-  /**
-   * Generates a single scene image with strict Negative Prompts and Pollinations open endpoints (9:16 Vertical 720x1280)
-   */
-  async generateSingleSceneImage(
-    sentenceText: string,
-    sceneIndex: number,
-    customPrompt?: string
-  ): Promise<string> {
-    const rawPrompt = customPrompt && customPrompt.trim().length > 10
-      ? customPrompt.trim()
-      : await this.expandSentenceToPrompt(sentenceText, sceneIndex);
-    
-    const finalPrompt = sanitizeEnglishPrompt(rawPrompt);
-    const nonce = generateNonce();
-    const seed = Math.floor(Math.random() * 900000 + 100000) + (sceneIndex * 137);
-    const encodedPrompt = encodeURIComponent(finalPrompt);
-    const encodedNegative = encodeURIComponent(STRICT_NEGATIVE_PARAM);
-    let modelParam = 'flux-schnell';
-
-    console.log(`[Scene #${sceneIndex} Image Prompt]: ${finalPrompt}`);
-    return `https://image.pollinations.ai/prompt/${encodedPrompt}?width=720&height=1280&nologo=true&seed=${seed}&negative=${encodedNegative}&model=${modelParam}&nonce=${nonce}&t=${Date.now()}`;
-  }
-
-  /**
-   * Generates a single scene item with verified ID, Index, and optional 15-second Storyboard metadata
-   */
-  async generateSingleScene(
-    sentenceText: string,
-    sceneIndex: number,
-    customPrompt?: string,
-    timeRange?: string,
-    startSec?: number,
-    endSec?: number,
-    visualTheme?: string
-  ): Promise<StoryboardSceneItem> {
-    const promptToUse = customPrompt ? sanitizeEnglishPrompt(customPrompt) : undefined;
-    const imageUrl = await this.generateSingleSceneImage(sentenceText, sceneIndex, promptToUse);
-    return {
-      id: `nano_scene_${Date.now()}_${sceneIndex}_${Math.floor(Math.random() * 10000)}`,
-      sentenceText,
-      imageUrl,
-      sceneIndex,
-      timeRange: timeRange || formatTimestampRange((sceneIndex - 1) * 15, sceneIndex * 15),
-      startSec: typeof startSec === 'number' ? startSec : (sceneIndex - 1) * 15,
-      endSec: typeof endSec === 'number' ? endSec : sceneIndex * 15,
-      cinematicPrompt: promptToUse || sanitizeEnglishPrompt(this.translateArabicMetaphors(sentenceText) || this.synthesizeVisualPromptFromArabic(sentenceText)),
-      visualTheme
-    };
   }
 
   /**
@@ -906,78 +766,6 @@ Return ONLY a valid JSON array:
       scenes,
       isFallbackContext: true
     };
-  }
-
-  /**
-   * Process all scenes dynamically according to the input sentences count (No 6-image limit!).
-   * Applies 1.5s delay between sequential calls to protect connection.
-   */
-  async processSceneSequence(
-    sentences: string[],
-    existingScenes?: ProxySceneItem[]
-  ): Promise<StoryboardSceneItem[]> {
-    const total = sentences.length;
-    const results: StoryboardSceneItem[] = [];
-
-    for (let i = 0; i < total; i++) {
-      const sentence = sentences[i];
-      const sceneIndex = i + 1;
-      const startSec = (sceneIndex - 1) * 15;
-      const endSec = sceneIndex * 15;
-      const timeRange = formatTimestampRange(startSec, endSec);
-
-      // Smart Image Caching: Retain already valid scenes
-      const existing = existingScenes?.find((s) => s.sceneIndex === sceneIndex);
-      const isAlreadyValid =
-        existing &&
-        existing.imageUrl &&
-        !existing.imageUrl.startsWith('data:image/svg') &&
-        !existing.imageUrl.includes('placeholder') &&
-        existing.imageUrl.length > 100 &&
-        (existing.imageUrl.startsWith('data:image') || existing.imageUrl.startsWith('http'));
-
-      if (isAlreadyValid) {
-        results.push({
-          ...existing,
-          sentenceText: sentence,
-          timeRange,
-          startSec,
-          endSec
-        });
-        continue;
-      }
-
-      console.log(`[Nano Banana Image Engine] Generating Dynamic Scene ${sceneIndex}/${total} [${timeRange}]: "${sentence.slice(0, 40)}..."`);
-      try {
-        const item = await this.generateSingleScene(sentence, sceneIndex, undefined, timeRange, startSec, endSec);
-        results.push(item);
-      } catch (err: any) {
-        console.warn(`[Nano Banana Image Engine] Scene ${sceneIndex} failover:`, err?.message || err);
-        const literalPrompt = sanitizeEnglishPrompt(this.translateArabicMetaphors(sentence) || this.synthesizeVisualPromptFromArabic(sentence));
-        const safePrompt = encodeURIComponent(literalPrompt);
-        const neg = encodeURIComponent(STRICT_NEGATIVE_PARAM);
-        const fallbackNonce = generateNonce();
-        const fallbackSeed = Math.floor(Math.random() * 900000 + 100000) + (sceneIndex * 137);
-        let modelParam = 'flux-schnell';
-        results.push({
-          id: `nano_scene_${Date.now()}_${sceneIndex}`,
-          sentenceText: sentence,
-          imageUrl: `https://image.pollinations.ai/prompt/${safePrompt}?width=720&height=1280&nologo=true&seed=${fallbackSeed}&negative=${neg}&model=${modelParam}&nonce=${fallbackNonce}&t=${Date.now()}`,
-          sceneIndex,
-          timeRange,
-          startSec,
-          endSec,
-          cinematicPrompt: literalPrompt
-        });
-      }
-
-      // 1.5-second sequential delay to protect connection and ensure 100% completion
-      if (i < total - 1) {
-        await new Promise((resolve) => setTimeout(resolve, 1500));
-      }
-    }
-
-    return results;
   }
 }
 

@@ -13,6 +13,7 @@ import { androidVoiceEngine, GeneratedVoiceResult, VoicePersona, FullLiteralTran
 import { MUSIC_SHORT } from './services/musicRecipes';
 import { cloudAudioLibrary } from './services/cloudAudioLibraryService';
 import { videoExportService } from './services/videoExportService';
+import { timedSrtFromAudio } from './services/subtitleSync';
 import { fileSaveService, saveFile, FileKind } from './services/fileSaveService';
 import { sceneImageService, SceneItem, SceneDiagnosticLog } from './services/sceneImageService';
 import {
@@ -64,6 +65,14 @@ import { ManualImagesModal } from './components/ManualImagesModal';
 import { SnapshotModal } from './components/SnapshotModal';
 import { ConfirmHost } from './components/ConfirmHost';
 import { askConfirm } from './services/confirmDialog';
+import { SpeakersPanel } from './components/SpeakersPanel';
+import { SceneLayoutPanel } from './components/SceneLayoutPanel';
+import { SceneVideoPanel } from './components/SceneVideoPanel';
+import { friendlyError } from './services/friendlyError';
+import { AiVideoPanel } from './components/AiVideoPanel';
+import { generateAiVideo } from './services/aiVideoService';
+import { layoutScenes, makeNarration } from './services/sceneLayout';
+import { readSpkMode, readSpkVoices, readSpkQuotes, readSpkDuo, duoEligible, parseSpeakers, syncActiveSpeakers, countTurnRequests } from './services/speakers';
 import { HelpModal } from './components/HelpModal';
 import { QuotaStatusModal } from './components/QuotaStatusModal';
 import { getImgEngine, setLastImgEngine } from './services/imageEngine';
@@ -82,7 +91,26 @@ import { AuditionTour } from './components/AuditionTour';
 import { SocialMetaBox } from './components/SocialMetaBox';
 import { TemplatesBar } from './components/TemplatesBar';
 import { NatureLayer } from './components/NatureLayer';
+import { ProduceBar, type ProduceApi } from './components/ProduceBar';
+import { PublishExtras } from './components/PublishExtras';
+import { useAwake } from './services/keepAwake';
 import { loadIntro, saveIntro, autoIntroTitle, type IntroPref } from './services/introCard';
+import { loadOutro, saveOutro, OUTRO_DEFAULT, type OutroPref } from './services/outroCard';
+import { UnifiedImage, type UniMode } from './components/UnifiedImage';
+import { HookBox } from './components/HookBox';
+import { StepCard } from './components/StepCard';
+import { VTabBar, VPane } from './components/VTabs';
+import { Fold } from './components/Fold';
+import { CtaBox } from './components/CtaBox';
+import { readUiState, writeUiState } from './services/uiState';
+import { openStep } from './services/steps';
+import { loadHook, saveHook, localQuotes, type HookPref } from './services/hook';
+import { checkNewText, onTextReset } from './services/textReset';
+import { FieldBox } from './components/FieldBox';
+import { SUB_STYLES, getSubStyle, setSubStyle } from './services/subStyles';
+import { ASPECTS, getAspectId, setAspectId } from './services/aspects';
+import { getLoudOn, setLoudOn, LOUD_TARGET } from './services/loudness';
+import { installTextDir, setUiDir } from './services/textDir';
 import { composeSceneImage, IMG_TEXT_Y } from './services/imageText';
 import { ImageTextEditor } from './components/ImageTextEditor';
 import { wavBlobToMp3 } from './services/mp3Encode';
@@ -561,6 +589,16 @@ export default function App() {
     } catch (e) {
       showToast(lang === 'ar' ? '⚠️ فشل حفظ النسخة (الحجم كبير أو التخزين ممتلئ)' : 'Failed to save snapshot');
     }
+  };
+
+  const handleApplyUnifiedImage = async (dataUrl: string, mode: UniMode, sel: number[]) => {
+    await handleSaveSnapshot((lang === 'ar' ? 'قبل صورة موحّدة ' : 'Before unified image ') + new Date().toLocaleTimeString());
+    setSceneItems((prev: SceneItem[]) => prev.map((s: SceneItem, i: number) => {
+      const hit = mode === 'all' || (mode === 'missing' && (!s.imageUrl || !!s.isFailed)) || (mode === 'selected' && sel.includes(i));
+      if (!hit) return s;
+      return { ...s, imageUrl: dataUrl, videoUrl: undefined, isCustom: true, isLoading: false, isFailed: false, isFallback: false };
+    }));
+    showToast(lang === 'ar' ? 'طُبّقت الصورة على المشاهد المحددة ✓' : 'Image applied ✓');
   };
 
   const handleRestoreSnapshot = async (id: string) => {
@@ -1750,11 +1788,47 @@ export default function App() {
   // =========================================================================
   const [isGenerating, setIsGenerating] = useState<boolean>(false);
   const [isExportingVideo, setIsExportingVideo] = useState<boolean>(false);
+  useAwake(isGenerating || isGeneratingScenes || isGeneratingIslamic || isTranslating || isMultiPlatformTranscribing || isOcrProcessing || isFileImporting || isTranscribingMic || isExportingVideo);
   const [showVideoSubtitles, setShowVideoSubtitles] = useState<boolean>(true);
   const [subLangs, setSubLangs] = useState<SubLang[]>(loadSubLangs);
   const [audioExp, setAudioExp] = useState<{ pct: number; t0: number; kind: string } | null>(null);
   const [, setAudioTick] = useState(0);
   const [intro, setIntro] = useState<IntroPref>(loadIntro);
+  const [outro, setOutro] = useState<OutroPref>(loadOutro);
+  const [hook, setHook] = useState<HookPref>(loadHook);
+  // نص جديد: تصفير كل ما يخص النص القديم (الهوك يُملأ باقتباس محلي من الجديد؛ المقدمة/الختام فارغان = تلقائي؛ نص الصور يُمسح)
+  useEffect(() => onTextReset((txt: string) => {
+    setHook((h: HookPref) => { const n = { ...h, title: h.on && h.mode === 'quote' ? (localQuotes(txt, 1)[0] || '') : '' }; saveHook(n); return n; });
+    setIntro((i: IntroPref) => { const n = { ...i, title: '' }; saveIntro(n); return n; });
+    setOutro((o: OutroPref) => { const n = { ...o, title: '' }; saveOutro(n); return n; });
+    setSceneItems((prev: SceneItem[]) => prev.map((s: SceneItem) => (s.overlay ? { ...s, overlay: undefined } : s)));
+  }), []);
+  const [subStyleId, setSubStyleId] = useState<string>(() => getSubStyle().id);
+  const [aspectSel, setAspectSel] = useState<string>(() => getAspectId());
+  // مقاس كل صورة مولَّدة (ختم عام): يُسجَّل مقاس الفيديو لحظة وصول الصورة، ويُقارَن عند تغيير المقاس
+  const aspStamps = useRef<Record<string, [string, string]>>((() => { try { return JSON.parse(localStorage.getItem('hfd_img_asp') || '{}'); } catch { return {}; } })());
+  const aspStop = useRef(false);
+  const [aspRev, setAspRev] = useState(0);
+  const [aspBusy, setAspBusy] = useState('');
+  const aspElig = (s: SceneItem) => !!s.imageUrl && !s.isLoading && !s.isCustom && !s.videoUrl && !s.stockId && !s.bgKind && (!s.genSource || s.genSource === 'flux');
+  useEffect(() => {
+    let ch = false;
+    const m = aspStamps.current;
+    for (const s of sceneItems) {
+      if (!aspElig(s)) continue;
+      const sig = s.imageUrl.length + ':' + s.imageUrl.slice(-24);
+      if (!m[s.id] || m[s.id][0] !== sig) { m[s.id] = [sig, aspectSel]; ch = true; }
+    }
+    if (ch) {
+      const ks = Object.keys(m);
+      if (ks.length > 400) ks.slice(0, ks.length - 400).forEach((k) => { delete m[k]; });
+      try { localStorage.setItem('hfd_img_asp', JSON.stringify(m)); } catch {}
+      setAspRev((v: number) => v + 1);
+    }
+  }, [sceneItems, aspectSel]);
+  const [loudSel, setLoudSel] = useState<boolean>(() => getLoudOn());
+  useEffect(() => { installTextDir(); }, []);
+  useEffect(() => { setUiDir(lang === 'ar' ? 'rtl' : 'ltr'); }, [lang]);
   const [showImgText, setShowImgText] = useState<boolean>(false);
   useEffect(() => {
     if (!audioExp) return;
@@ -1781,6 +1855,8 @@ export default function App() {
   const genRef = useRef<{ id: number; ctl: AbortController | null }>({ id: 0, ctl: null });
   const engineOverrideRef = useRef<VoiceEngineMode | null>(null);
   const [edgePick, setEdgePickState] = useState<EdgePick | null>(readEdgePick);
+  // عناوين المتكلمين تُحذف من الترجمة والتصدير فقط عند تفعيل «حوار متعدد المتكلمين»
+  useEffect(() => { syncActiveSpeakers(inputText); }, [inputText]);
   const setEdgePick = (p: EdgePick | null) => { setEdgePickState(p); saveEdgePick(p); };
   const [ttsServer, setTtsServerState] = useState<string>(readTtsServer);
   const setTtsServer = (s: string) => { saveTtsServer(s); setTtsServerState(s); setEdgePickState(readEdgePick()); };
@@ -1804,7 +1880,9 @@ export default function App() {
     const timer = setTimeout(() => {
       saveAudioResult(voiceResult);
     }, 1500);
-    return () => clearTimeout(timer);
+    const onVis = () => { if (document.visibilityState === 'hidden') { clearTimeout(timer); saveAudioResult(voiceResult); } };
+    document.addEventListener('visibilitychange', onVis);
+    return () => { clearTimeout(timer); document.removeEventListener('visibilitychange', onVis); };
   }, [voiceResult]);
 
   const [toastMessage, setToastMessage] = useState<string | null>(null);
@@ -1843,7 +1921,7 @@ export default function App() {
           saved.sceneItems.forEach((sc: any) => {
             if (sc && !sc.imageUrl && sc.sentenceText) {
               getCachedSceneImage(sc.sceneIndex, sc.sentenceText).then((img) => {
-                if (img) setSceneItems((prev) => prev.map((x) => (x.id === sc.id && !x.imageUrl ? { ...x, imageUrl: img } : x)));
+                if (img) setSceneItems((prev) => prev.map((x) => (x.id === sc.id && !x.imageUrl ? { ...x, imageUrl: img, isFailed: false } : x)));
               }).catch(() => {});
             }
           });
@@ -1864,11 +1942,53 @@ export default function App() {
   }, [confirmIncompleteClear]);
 
   const savedImageKeysRef = useRef<Set<string>>(new Set());
+  const hadDataRef = useRef(false);
+
+  // استعادة حالة الواجهة بعد إعادة التحميل (نوع الصوت، ملف الترجمة المستورد، المشهد النشط، خيارات الستوري الإسلامي، وضع الترجمة)
+  const uiReadyRef = useRef(false);
+  useEffect(() => {
+    try {
+      const u: any = readUiState();
+      const okNum = (x: any) => typeof x === 'number' && isFinite(x);
+      if (['auto', 'man', 'woman', 'child', 'cartoon'].includes(u.persona)) setSelectedVoicePersona(u.persona);
+      if (u.translateMode === 'full_literal' || u.translateMode === 'instant') setTranslateMode(u.translateMode);
+      if (typeof u.islamicStyle === 'string') setIslamicStyle(u.islamicStyle as any);
+      if (okNum(u.islamicPalette) || u.islamicPalette === 'auto') setIslamicPalette(u.islamicPalette);
+      if (typeof u.islamicShowText === 'boolean') setIslamicShowText(u.islamicShowText);
+      if (u.importSrt && Array.isArray(u.importSrt.chunks) && typeof u.importSrt.lang === 'string') setImportSrt(u.importSrt);
+      if (u.importData && Array.isArray(u.importData.orig) && u.importData.byLang && typeof u.importData.byLang === 'object') setImportData(u.importData);
+      if (okNum(u.activeScene) && u.activeScene > 0) {
+        let n = 0;
+        try { n = (JSON.parse(localStorage.getItem('hfd_autosave_state') || '{}').sceneItems || []).length; } catch {}
+        if (n > 0) setActiveSceneIndex(Math.min(u.activeScene, n - 1));
+      }
+    } catch (e) { console.warn('UI state restore notice:', e); }
+    setTimeout(() => { uiReadyRef.current = true; }, 0);
+  }, []);
+
+  // حفظ حالة الواجهة (يتأخر ثانيتين، ويُحفظ فوراً عند إخفاء التطبيق)
+  useEffect(() => {
+    if (!uiReadyRef.current) return;
+    const save = () => writeUiState({
+      persona: selectedVoicePersona, translateMode, islamicStyle, islamicPalette, islamicShowText,
+      importSrt, importData, activeScene: activeSceneIndex
+    }, !!inputText.trim() || sceneItems.length > 0);
+    const timer = setTimeout(save, 2000);
+    const onHide = () => { clearTimeout(timer); save(); };
+    const onVis = () => { if (document.visibilityState === 'hidden') onHide(); };
+    document.addEventListener('visibilitychange', onVis);
+    window.addEventListener('pagehide', onHide);
+    return () => { clearTimeout(timer); document.removeEventListener('visibilitychange', onVis); window.removeEventListener('pagehide', onHide); };
+  }, [selectedVoicePersona, translateMode, islamicStyle, islamicPalette, islamicShowText, importSrt, importData, activeSceneIndex, inputText, sceneItems.length]);
 
   // 2. Debounced auto-save (at least 2s debounce, only when data actually changes)
   useEffect(() => {
-    if (!inputText.trim() && sceneItems.length === 0) return;
-    const timer = setTimeout(() => {
+    if (!inputText.trim() && sceneItems.length === 0) {
+      if (hadDataRef.current) { try { localStorage.removeItem('hfd_autosave_state'); } catch {} }
+      return;
+    }
+    hadDataRef.current = true;
+    const doSave = () => {
       try {
         const payload = {
           inputText,
@@ -1882,10 +2002,11 @@ export default function App() {
           enableBassBoost,
           enableVocalClarity,
           enableEloquenceEnhancer,
-          sceneItems: slimScenesForStorage(sceneItems).map(({ diagnosticLogs, videoUrl, isLoading, isFailed, retryCount, ...rest }: any) => rest),
+          sceneItems: slimScenesForStorage(sceneItems).map(({ diagnosticLogs, videoUrl, isLoading, retryCount, ...rest }: any) => rest),
           savedAt: Date.now()
         };
-        localStorage.setItem('hfd_autosave_state', JSON.stringify(payload));
+        let lsOk = true;
+        try { localStorage.setItem('hfd_autosave_state', JSON.stringify(payload)); } catch (e) { lsOk = false; console.warn('autosave localStorage notice:', e); }
         sceneItems.forEach((s) => {
           if (s.imageUrl && s.imageUrl.startsWith('data:') && s.sentenceText) {
             const k = `${s.sceneIndex}_${s.imageUrl.length}_${s.sentenceText.length}`;
@@ -1895,14 +2016,20 @@ export default function App() {
             }
           }
         });
-        setShowAutoSavedBadge(true);
-        setTimeout(() => setShowAutoSavedBadge(false), 2000);
+        if (lsOk) {
+          setShowAutoSavedBadge(true);
+          setTimeout(() => setShowAutoSavedBadge(false), 2000);
+        }
       } catch (e) {
         console.warn('Debounced auto-save notice:', e);
       }
-    }, 4000);
-
-    return () => clearTimeout(timer);
+    };
+    const timer = setTimeout(doSave, 4000);
+    const onHide = () => { clearTimeout(timer); doSave(); };
+    const onVis = () => { if (document.visibilityState === 'hidden') onHide(); };
+    document.addEventListener('visibilitychange', onVis);
+    window.addEventListener('pagehide', onHide);
+    return () => { clearTimeout(timer); document.removeEventListener('visibilitychange', onVis); window.removeEventListener('pagehide', onHide); };
   }, [inputText, selectedDialect, speed, enthusiasm, voiceDepth, bgMusicEnabled, bgMusic, enableStudioReverb, enableBassBoost, enableVocalClarity, enableEloquenceEnhancer, sceneItems]);
 
   // =========================================================================
@@ -1932,7 +2059,7 @@ export default function App() {
       : Math.abs(lastScene.endSec - targetDuration) > 1;
 
     // v98: ألبوم Flux له مشاهد أطول عمداً؛ لا نعيد تقسيمه، فقط نعدّل توقيته نسبياً عند اختلاف مدة الصوت
-    if (sceneItems.some((s) => s.genSource === 'flux')) {
+    if (sceneItems[0]?.manual || sceneItems.some((s) => s.genSource === 'flux')) {
       if (durationMismatch && lastScene.endSec > 0) {
         const goal = voiceResult?.duration && voiceResult.duration > 1 ? voiceResult.duration : targetDuration;
         const k = goal / lastScene.endSec;
@@ -1964,6 +2091,12 @@ export default function App() {
         retryCount: 0
       }));
       
+      // حماية: لا نحذف مشاهد فيها صور بناءً على تقدير نصّي للمدة (يتغيّر مع كل تعديل للنص/السرعة)؛ الحذف فقط عند مدة صوت/SRT حقيقية ومع تنبيه
+      const dropped = sceneItems.slice(updated.length);
+      const realDur = (voiceResult?.duration || 0) > 1 || !!voiceResult?.srtContent?.includes('-->');
+      if (dropped.some((s) => s.imageUrl) && !realDur) return;
+      if (dropped.length) showToast(lang === 'ar' ? `قُصّرت المشاهد: حُذف ${dropped.length} مشهد زائد عن مدة الصوت` : `Scenes trimmed: ${dropped.length} extra scene(s) removed`);
+
       // Preserve existing valid images
       const preserved = updated.map(up => {
         const existing = sceneItems.find(ex => ex.sceneIndex === up.sceneIndex);
@@ -1997,8 +2130,10 @@ export default function App() {
           sceneItems: slimScenesForStorage(sceneItems),
           savedAt: Date.now()
         };
-        localStorage.setItem('hfd_autosave_state', JSON.stringify(payload));
-        localStorage.setItem('hfd_backup_before_import', JSON.stringify(payload));
+        const json = JSON.stringify(payload);
+        localStorage.setItem('hfd_autosave_state', json);
+        try { localStorage.setItem('hfd_backup_before_import', json); }
+        catch { showToast('⚠️ تعذّر حفظ نسخة احتياطية قبل الاستيراد (مساحة التخزين ممتلئة)'); }
         setShowAutoSavedBadge(true);
         setTimeout(() => setShowAutoSavedBadge(false), 2000);
       }
@@ -2511,17 +2646,13 @@ export default function App() {
         (readyScene, idx, currentList) => {
           // Instant real-time card reveal: As each scene finishes, it appears immediately in the album!
           setSceneItems([...currentList]);
-          if (idx === 0) setActiveSceneIndex(0); // أول ظهور فقط يحرّك التحديد؛ لا نقفز بالمستخدم أثناء التصفح
+          if (idx === 0 && !readyScene.imageUrl) setActiveSceneIndex(0); // أول ظهور فقط يحرّك التحديد؛ لا نقفز بالمستخدم أثناء التصفح
 
           // Direct DOM Node Injection: update img src immediately on completion
           try {
             const cardImg = document.getElementById(`scene-card-img-${idx}`) as HTMLImageElement | null;
             if (cardImg && readyScene.imageUrl) {
               cardImg.src = readyScene.imageUrl;
-            }
-            const spotImg = document.getElementById('scene-card-spotlight-img') as HTMLImageElement | null;
-            if (spotImg && (idx === 0 || idx === activeSceneIndex) && readyScene.imageUrl) {
-              spotImg.src = readyScene.imageUrl;
             }
           } catch {}
         },
@@ -2727,19 +2858,54 @@ export default function App() {
     }
   };
 
-  const handleMotionSingle = async (i: number) => {
+  const handleMotionSingle = async (i: number, typedQuery?: string) => {
     const sc = sceneItems[i];
     if (!sc || sc.isLoading) return;
     setSceneItems((prev) => prev.map((s, k) => (k === i ? { ...s, isLoading: true } : s)));
     try {
       const used = sceneItems.map((s) => s.stockId).filter(Boolean) as string[];
-      const v = await fetchStockVideo(detectMotionQuery(sc.sentenceText, sc.motionCategory || 'nature'), used);
+      const v = await fetchStockVideo(typedQuery || detectMotionQuery(sc.sentenceText, sc.motionCategory || 'nature'), used);
       const poster = await captureVideoPoster(v.url);
-      setSceneItems((prev) => prev.map((s, k) => (k === i ? { ...s, imageUrl: poster || s.imageUrl, videoUrl: v.url, credit: v.credit, stockId: v.id, genSource: 'video', motionCategory: s.motionCategory || 'nature', isLoading: false, isFailed: false } : s)));
+      setSceneItems((prev) => prev.map((s, k) => (k === i ? { ...s, imageUrl: poster || s.imageUrl, videoUrl: v.url, videoStart: 0, credit: v.credit, stockId: v.id, genSource: 'video', motionCategory: s.motionCategory || 'nature', isLoading: false, isFailed: false } : s)));
       if (poster) saveCachedSceneImage(sc.sceneIndex, sc.sentenceText, poster, '', sc.timeRange).catch(() => {});
     } catch (e: any) {
       setSceneItems((prev) => prev.map((s, k) => (k === i ? { ...s, isLoading: false } : s)));
       showToast(lang === 'ar' ? '⚠️ تعذر جلب فيديو: ' + String(e?.message || e).slice(0, 80) : 'Video fetch failed');
+    }
+  };
+
+  // فيديو من الهاتف لمشهد (يبقى ما دامت الصفحة مفتوحة فقط؛ الصورة المصغّرة تُحفظ)
+  const handleSceneVideoFile = async (i: number, file: File) => {
+    const sc = sceneItems[i];
+    if (!sc || sc.isLoading) return;
+    if (!file.type.startsWith('video/')) { showToast(lang === 'ar' ? 'اختر ملف فيديو (MP4 أو MOV).' : 'Please choose a video file.'); return; }
+    if (file.size > 150 * 1024 * 1024) { showToast(lang === 'ar' ? 'الفيديو كبير (أكثر من 150 ميغابايت).' : 'Video too large (max 150MB).'); return; }
+    const url = URL.createObjectURL(file);
+    const poster = await captureVideoPoster(url);
+    if (!poster) { URL.revokeObjectURL(url); showToast(lang === 'ar' ? 'تعذّر قراءة هذا الفيديو على المتصفح. جرّب MP4.' : 'Cannot read this video. Try MP4.'); return; }
+    setSceneItems((prev) => prev.map((s, k) => {
+      if (k !== i) return s;
+      if (s.videoUrl && s.videoUrl.startsWith('blob:')) { try { URL.revokeObjectURL(s.videoUrl); } catch {} }
+      return { ...s, imageUrl: poster, videoUrl: url, videoStart: 0, credit: undefined, stockId: undefined, genSource: 'video', isLoading: false, isFailed: false };
+    }));
+    saveCachedSceneImage(sc.sceneIndex, sc.sentenceText, poster, '', sc.timeRange).catch(() => {});
+    showToast(lang === 'ar' ? '🎬 أُضيف الفيديو للمشهد' : '🎬 Video added to scene');
+  };
+
+  // توليد مقطع بالذكاء لمشهد (اختياري، طلب واحد لكل ضغطة بعد تأكيد المستخدم داخل اللوحة)
+  const handleAiVideo = async (i: number, p: { prompt: string; duration: number; model: string }) => {
+    const sc = sceneItems[i];
+    if (!sc || sc.isLoading) return;
+    setSceneItems((prev) => prev.map((s, k) => (k === i ? { ...s, isLoading: true } : s)));
+    try {
+      const v = await generateAiVideo({ ...p, aspect: aspectSel });
+      const poster = await captureVideoPoster(v.url);
+      setSceneItems((prev) => prev.map((s, k) => (k === i ? { ...s, imageUrl: poster || s.imageUrl, videoUrl: v.url, videoStart: 0, credit: 'AI video · Pollinations', stockId: v.id, genSource: 'video', isLoading: false, isFailed: false } : s)));
+      if (poster) saveCachedSceneImage(sc.sceneIndex, sc.sentenceText, poster, '', sc.timeRange).catch(() => {});
+      showToast(lang === 'ar' ? '🎬 تم توليد المقطع' : '🎬 Clip generated');
+    } catch (e: any) {
+      setSceneItems((prev) => prev.map((s, k) => (k === i ? { ...s, isLoading: false } : s)));
+      showToast('⚠️ ' + friendlyError(e, lang).slice(0, 140));
     }
   };
 
@@ -2768,6 +2934,21 @@ export default function App() {
   // «إعادة» و«تبديل» يمرّان من هنا فقط
   const handleRetrySingleScene = (targetIndex: number) => regenerateScene(targetIndex);
   const handleSwapSceneImage = (sceneIndex: number) => regenerateScene(sceneItems.findIndex((x) => x.sceneIndex === sceneIndex));
+  // صور بمقاس يخالف مقاس الفيديو الحالي (القديمة بلا ختم تُعدّ سليمة)
+  const aspMis: number[] = aspRev >= 0 ? sceneItems.map((s: SceneItem, i: number) => (aspElig(s) && aspStamps.current[s.id] && aspStamps.current[s.id][1] !== aspectSel ? i : -1)).filter((i: number) => i >= 0) : [];
+  const regenMismatch = async () => {
+    if (aspBusy) { aspStop.current = true; return; }
+    aspStop.current = false;
+    const ids = aspMis.map((i: number) => sceneItems[i].id);
+    try {
+      for (let n = 0; n < ids.length; n++) {
+        if (aspStop.current) break;
+        setAspBusy(`${n + 1}/${ids.length}`);
+        const i = sceneItems.findIndex((x: SceneItem) => x.id === ids[n]);
+        if (i >= 0) await regenerateScene(i);
+      }
+    } finally { setAspBusy(''); aspStop.current = false; }
+  };
 
   // 3.65 استيراد صورة مخصصة من استوديو أو ملفات الهاتف للمشهد الحالي
   const handleSceneCustomImageUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -2965,7 +3146,13 @@ export default function App() {
     }
     const file = e.target.files?.[0];
     if (!file) return;
+    try { await importDocFile(file); } finally {
+      setIsFileImporting(false);
+      if (docInputRef.current) docInputRef.current.value = '';
+    }
+  };
 
+  const importDocFile = async (file: File) => {
     // 1. Immediately secure existing text and settings in LocalStorage before processing
     saveCurrentStateToLocalStorage();
 
@@ -3029,9 +3216,8 @@ export default function App() {
         }
       } catch (jsonErr) {
         console.warn('JSON project import fallback:', jsonErr);
-      } finally {
-        setIsFileImporting(false);
-        if (docInputRef.current) docInputRef.current.value = '';
+        showToast(lang === 'ar' ? 'تعذّر استيراد هذا الملف؛ لم يتغيّر نصّك' : 'Could not import this file; your text is unchanged');
+        return;
       }
     }
 
@@ -3062,9 +3248,8 @@ export default function App() {
         return;
       } catch (srtErr) {
         console.warn('SRT import fallback:', srtErr);
-      } finally {
-        setIsFileImporting(false);
-        if (docInputRef.current) docInputRef.current.value = '';
+        showToast(lang === 'ar' ? 'تعذّر استيراد هذا الملف؛ لم يتغيّر نصّك' : 'Could not import this file; your text is unchanged');
+        return;
       }
     }
 
@@ -3097,11 +3282,12 @@ export default function App() {
           confetti({ particleCount: 35, spread: 55, origin: { y: 0.4 } });
           return;
         }
+        showToast(lang === 'ar' ? 'تعذّر استيراد هذا الملف؛ لم يتغيّر نصّك' : 'Could not import this file; your text is unchanged');
+        return;
       } catch (audioErr) {
         console.warn('Audio file import fallback:', audioErr);
-      } finally {
-        setIsFileImporting(false);
-        if (docInputRef.current) docInputRef.current.value = '';
+        showToast(lang === 'ar' ? 'تعذّر استيراد هذا الملف؛ لم يتغيّر نصّك' : 'Could not import this file; your text is unchanged');
+        return;
       }
     }
 
@@ -3129,14 +3315,12 @@ export default function App() {
           setTimeout(() => setShowAutoSavedBadge(false), 2000);
         } catch {}
       }
+      if (!extracted || !extracted.trim()) throw new Error('لم أجد نصاً في الملف.');
       showToast(t.toastFileSuccess);
       confetti({ particleCount: 35, spread: 55, origin: { y: 0.4 } });
     } catch (err: any) {
       console.warn('File Import notice:', err);
       showToast(err?.message || 'تعذر استخراج النص من هذا الملف.');
-    } finally {
-      setIsFileImporting(false);
-      if (docInputRef.current) docInputRef.current.value = '';
     }
   };
 
@@ -3157,7 +3341,7 @@ export default function App() {
       setVoiceResult(r);
       showToast(lang === 'ar' ? 'تم استيراد الملف الصوتي' : 'Audio imported');
     } catch (e: any) {
-      setGenerationError(e?.message || 'Import error');
+      setGenerationError(friendlyError(e, lang));
     }
   };
 
@@ -3213,6 +3397,29 @@ export default function App() {
       return;
     }
 
+    // حوار متعدد المتكلمين مع Gemini: طلب لكل تبديل متكلم، فيُسأل المستخدم قبل الاستهلاك
+    {
+      const sm = readSpkMode(), sq = readSpkQuotes();
+      if ((sm !== 'off' || sq.ayah || sq.hadith) && (engineOverrideRef.current || voiceEngine) !== 'edge') {
+        const pk = parseSpeakers(stripTimestamps(inputText), sm, sq);
+        const dz = readSpkDuo() && duoEligible(pk);
+        const n = pk.active ? countTurnRequests(pk, dz) : 0;
+        if (n > 1 && !(await askConfirm(lang === 'ar'
+          ? `حوار متعدد المتكلمين: سيستهلك حتى ≈ ${n} طلب صوت من حصة Gemini (${dz ? 'صوتان في طلب واحد' : 'طلب لكل تبديل متكلم'}؛ ما سبق توليده بنفس النص والصوت يُعاد من الذاكرة بلا طلب). إن كانت حصتك 3 طلبات في الدقيقة فسيستغرق عدة دقائق (ننتظر تلقائياً). للتوليد المجاني اختر «مجاني». متابعة؟`
+          : `Multi-speaker dialogue: up to ≈ ${n} Gemini voice requests (${dz ? 'two voices per request' : 'one per speaker change'}; already-generated turns are reused). With a 3/min limit it takes several minutes (auto-wait). Choose Free for no quota. Continue?`))) return;
+      }
+    }
+    // نص طويل بمحرك Gemini أو «تلقائي»: طلب لكل ≈4500 حرف، فيُسأل المستخدم عند 3 طلبات أو أكثر (الحوار له سؤاله أعلاه)
+    {
+      const e0 = engineOverrideRef.current || voiceEngine;
+      const sq0 = readSpkQuotes();
+      if (e0 !== 'edge' && readSpkMode() === 'off' && !sq0.ayah && !sq0.hadith) {
+        const nCh = androidVoiceEngine.splitTextIntoSmartChunks(stripTimestamps(inputText), 4500).length;
+        if (nCh >= 3 && !(await askConfirm(lang === 'ar'
+          ? `النص طويل: سيستهلك حتى ≈ ${nCh} طلب صوت من حصة Gemini (طلب لكل ≈4500 حرف). إن كانت حصتك 3 طلبات في الدقيقة فسيستغرق عدة دقائق، وإن نفدت الحصة يكمل المجاني تلقائياً في وضع «تلقائي». للتوليد المجاني بلا استهلاك اختر «مجاني». متابعة؟`
+          : `Long text: up to ≈ ${nCh} Gemini voice requests (one per ≈4500 characters). With a 3/min limit it takes several minutes; in Auto mode it continues free if quota runs out. Choose Free for no quota. Continue?`))) return;
+      }
+    }
     const runId = ++genRef.current.id;
     const ctl = new AbortController();
     genRef.current.ctl = ctl;
@@ -3249,6 +3456,7 @@ export default function App() {
           edgeVoice: edgePick?.voice,
           edgeProvider: ttsServer === 'auto' ? undefined : ttsServer,
           ...speechHooks(ctl.signal),
+          speakers: { mode: readSpkMode(), voices: readSpkVoices(), quotes: readSpkQuotes(), duo: readSpkDuo() },
           enableAutoSfx,
           sfxVolumeScale,
           disabledSfxMoods,
@@ -3270,6 +3478,7 @@ export default function App() {
         releaseUrls([voiceResult.audioBlobUrl, voiceResult.mp3BlobUrl]);
       }
       setVoiceResult(result);
+      checkNewText(result.txtContent || inputText);
 
       // Calibrate speech rate from the newly generated voice
       if (result.duration > 1 && inputText.trim()) {
@@ -3287,11 +3496,12 @@ export default function App() {
         : t.toastGenSuccess
       );
       confetti({ particleCount: 45, spread: 60, origin: { y: 0.7 } });
+      return result;
     } catch (err: any) {
       if (genRef.current.id !== runId || err?.name === 'AbortError') return;
       console.warn('Generation notice:', err);
       if (err?.message?.includes('429')) show429Toast();
-      setGenerationError(err?.message || 'Generation error');
+      setGenerationError(friendlyError(err, lang));
     } finally {
       if (genRef.current.id === runId) setIsGenerating(false);
     }
@@ -3433,13 +3643,22 @@ export default function App() {
     }
   };
 
-  const handleDownloadSrt = () => {
+  const handleDownloadSrt = async () => {
     if (!voiceResult) return;
-    handleDownloadFile(voiceResult.srtContent, `hfd_subtitles_${Date.now()}.srt`, 'text/plain;charset=utf-8');
+    let content = voiceResult.srtContent;
+    // SRT التقديري (بعدد الحروف) يُستبدل بتوقيت الصوت الفعلي ليطابق الفيديو
+    if (voiceResult.srtSynthetic && voiceResult.audioBlobUrl) {
+      try {
+        const s = await timedSrtFromAudio({ text: voiceResult.txtContent, audioUrl: voiceResult.audioBlobUrl, total: voiceResult.duration });
+        if (s.trim()) content = s;
+      } catch { /* نبقى على التقديري */ }
+    }
+    handleDownloadFile(content, `hfd_subtitles_${Date.now()}.srt`, 'text/plain;charset=utf-8');
   };
 
   // Synchronized Waveform Video Export (MP4) with Multi-Image Scene Sequence Timeline Sync
-  const handleDownloadVideo = async () => {
+  const handleDownloadVideo = async (opt?: any) => {
+    const noSave = !!(opt && opt.noSave === true);
     if (!voiceResult) return;
     if (!voiceResult.audioBlobUrl) {
       showToast(lang === 'ar' ? 'أضف ملفاً صوتياً أولاً لتصدير الفيديو' : 'Add an audio file first to export video');
@@ -3458,6 +3677,15 @@ export default function App() {
     const abortController = new AbortController();
     videoExportAbortControllerRef.current = abortController;
 
+    // تنبيه: مغادرة التطبيق أثناء التصدير قد تجمّد الفيديو (المتصفح يوقف الرسم في الخلفية)
+    let hid = false, warned = false;
+    const warnTxt = 'غادرتَ التطبيق أثناء التصدير: قد يحتوي الفيديو على توقف أو تجمّد؛ الأفضل إبقاء الشاشة مفتوحة وإعادة التصدير.';
+    const onVisX = () => {
+      if (document.hidden) { hid = true; return; }
+      if (hid && !warned) { warned = true; showToast(warnTxt); }
+    };
+    document.addEventListener('visibilitychange', onVisX);
+
     try {
       const videoBlob = await videoExportService.exportWaveformVideo({
         audioUrl: voiceResult.audioBlobUrl,
@@ -3466,7 +3694,8 @@ export default function App() {
         waveformPoints: voiceResult.waveformPoints,
         srtContent: voiceResult.srtSynthetic ? undefined : voiceResult.srtContent,
         sceneImages: sceneItems.length > 0 ? sceneItems : null,
-        aspectRatio: '9:16',
+        aspectRatio: aspectSel,
+        loudness: loudSel,
         showSubtitles: showVideoSubtitles,
         isEducationMode: isEducationMode,
         educationValueType: educationValueType,
@@ -3475,14 +3704,20 @@ export default function App() {
         subtitleSize,
         showWaveform,
         showTimer,
-        introTitle: intro.on ? (intro.title.trim() || autoIntroTitle(voiceResult.txtContent)) : null,
+        introTitle: intro.on && !(hook.on && hook.title.trim()) ? (intro.title.trim() || autoIntroTitle(voiceResult.txtContent)) : null,
+        hookTitle: hook.on ? (hook.title.trim() || null) : null,
+        hookSec: hook.sec,
+        hookCold: hook.on && hook.cold,
+        onNotice: (m: string) => showToast(m),
+        outroTitle: outro.on ? (outro.title.trim() || OUTRO_DEFAULT) : null,
         signal: abortController.signal,
         onProgress: (pct) => setVideoProgress(pct)
       });
 
-      handleDownloadFile(videoBlob, `hfd_short_${Date.now()}.mp4`, 'video/mp4');
-      showToast(t.toastVideoSuccess);
+      if (!noSave) handleDownloadFile(videoBlob, `hfd_short_${Date.now()}.mp4`, 'video/mp4');
+      showToast(hid ? warnTxt : t.toastVideoSuccess);
       confetti({ particleCount: 50, spread: 70, origin: { y: 0.8 } });
+      return videoBlob;
     } catch (err: any) {
       if (abortController.signal.aborted) {
         console.log('Video export aborted by user');
@@ -3491,6 +3726,7 @@ export default function App() {
       console.warn('Video Render notice:', err);
       showToast(t.toastVideoError);
     } finally {
+      document.removeEventListener('visibilitychange', onVisX);
       if (exportTimerRef.current) {
         clearInterval(exportTimerRef.current);
         exportTimerRef.current = null;
@@ -3513,6 +3749,30 @@ export default function App() {
     setIsExportingVideo(false);
     setVideoProgress(0);
     showToast(lang === 'ar' ? 'تم إلغاء تصدير الفيديو بأمان' : 'Video export cancelled safely');
+  };
+
+  // إنتاج وإرسال: يعيد استعمال المعالجات القائمة؛ المرجع يحمل آخر نسخة منها بعد كل رسم (لا حالة قديمة بين الخطوات)
+  const prodLatest = useRef<any>(null);
+  prodLatest.current = { voiceResult, sceneItems, genVoice: handleGenerateVoice, genScenes: handleGenerateSceneSequence, genMissing: handleGenerateMissingScenes, video: handleDownloadVideo };
+  const prodFlush = () => new Promise<void>((r) => setTimeout(r, 120));
+  const produceApi: ProduceApi = {
+    stats: () => {
+      const L = prodLatest.current;
+      const sc: SceneItem[] = L.sceneItems;
+      return { voice: !!L.voiceResult, scenes: sc.length, missing: sc.filter((s: SceneItem) => !s.imageUrl && !s.videoUrl).length };
+    },
+    scenes: async () => {
+      const L = prodLatest.current;
+      if (L.sceneItems.length > 0) await L.genMissing(); else await L.genScenes();
+      await prodFlush();
+    },
+    voice: async () => { await prodLatest.current.genVoice(); await prodFlush(); },
+    video: async () => { await prodFlush(); const b = await prodLatest.current.video({ noSave: true }); return b || null; },
+    stop: () => {
+      try { handleStopGenerate(); } catch { /* ignore */ }
+      try { sceneImageService.stopGeneration(); } catch { /* ignore */ }
+      try { handleCancelExportVideo(); } catch { /* ignore */ }
+    }
   };
 
   // 7. Full Project JSON Backup Export Handler (Text, Sliders, Persona, DSP Filters, Music)
@@ -3728,20 +3988,10 @@ export default function App() {
         {/* ========================================================================= */}
         {/* 1. SECTION 1: المدخلات الذكية وتوليد تسلسل المشاهد (Smart Inputs)          */}
         {/* ========================================================================= */}
-        <section className={`rounded-3xl p-4 sm:p-5 border transition-colors shadow-sm space-y-3.5 ${
-          isDarkMode ? 'bg-slate-900 border-slate-800' : 'bg-white border-slate-200/90'
-        }`}>
-          <div className="flex flex-wrap items-center justify-between gap-y-1.5">
-            <div className="flex items-center gap-2">
-              <span className={`w-6 h-6 rounded-full text-xs font-black flex items-center justify-center ${
-                isDarkMode ? 'bg-blue-950 text-blue-400 border border-blue-800/40' : 'bg-blue-100 text-blue-600'
-              }`}>
-                1
-              </span>
-              <h2 className="text-sm font-extrabold whitespace-nowrap">
-                {t.sec1Title}
-              </h2>
-            </div>
+        <section className="space-y-3">
+          <StepCard id="text" icon="✍️" isDarkMode={isDarkMode} title={lang === 'ar' ? 'النص' : 'Text'}
+            summary={inputText.trim() ? `${inputText.length.toLocaleString()} ${lang === 'ar' ? 'حرف' : 'chars'}` : (lang === 'ar' ? 'فارغ' : 'empty')}>
+          <div className="flex flex-wrap items-center justify-end gap-2">
 
             {/* Smart Chunking badge for large texts */}
             {inputText.length > 5000 && (
@@ -4040,8 +4290,9 @@ export default function App() {
             <button
               type="button"
               onClick={() => {
+                openStep('scenes');
                 if (isGeneratingScenes || sceneItems.length > 0) {
-                  document.getElementById('hfd-scene-album')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+                  setTimeout(() => document.getElementById('hfd-scene-album')?.scrollIntoView({ behavior: 'smooth', block: 'start' }), 80);
                 } else {
                   setShowImageGenSheet(true);
                 }
@@ -4311,7 +4562,7 @@ export default function App() {
             <button
               type="button"
               style={{ order: 19, gridColumn: 'span 2' }} data-r="ex"
-              onClick={() => document.getElementById('hfd-voice-engine')?.scrollIntoView({ behavior: 'smooth', block: 'start' })}
+              onClick={() => { openStep('voice'); setTimeout(() => document.getElementById('hfd-voice-engine')?.scrollIntoView({ behavior: 'smooth', block: 'start' }), 80); }}
               className={`min-h-[54px] sm:min-h-[58px] py-1 gap-0.5 rounded-2xl border flex flex-col items-center justify-center transition-all active:scale-95 shadow-sm ${
                 isDarkMode
                   ? 'bg-amber-950/60 hover:bg-amber-900/60 border-amber-700/60'
@@ -4350,34 +4601,23 @@ export default function App() {
               handleDocFileChange(e);
             }}
           />
+          </StepCard>
         </section>
 
         {/* ========================================================================= */}
         {/* 2. SECTION 2: التحكم الرشيق ونظام الموسيقى الذكي الاختياري                  */}
         {/* ========================================================================= */}
-        <section className={`rounded-3xl p-4 sm:p-5 border transition-colors shadow-sm space-y-4 ${
-          isDarkMode ? 'bg-slate-900 border-slate-800' : 'bg-white border-slate-200/90'
-        }`}>
-          <div className="flex flex-wrap items-center justify-between gap-y-1.5">
-            <div className="flex items-center gap-2">
-              <span className={`w-6 h-6 rounded-full text-xs font-black flex items-center justify-center ${
-                isDarkMode ? 'bg-indigo-950 text-indigo-400 border border-indigo-800/40' : 'bg-indigo-100 text-indigo-600'
-              }`}>
-                2
-              </span>
-              <h2 id="hfd-voice-sec" className="text-sm font-extrabold whitespace-nowrap scroll-mt-2">
-                {t.sec2Title}
-              </h2>
-            </div>
-            <span className={`text-[10px] font-bold px-2.5 py-0.5 rounded-full border whitespace-nowrap ${
-              isDarkMode
-                ? 'text-emerald-400 bg-emerald-950/60 border-emerald-800/40'
-                : 'text-emerald-600 bg-emerald-50 border-emerald-200/60'
-            }`}>
-              {t.sec2Badge}
-            </span>
-          </div>
+        <section className="space-y-3">
+          <StepCard id="voice" icon="🎙️" anchor="hfd-voice-sec" isDarkMode={isDarkMode} title={lang === 'ar' ? 'الصوت' : 'Voice'}
+            summary={voiceResult ? (lang === 'ar' ? '✓ الصوت جاهز' : '✓ Voice ready') : (lang === 'ar' ? 'لم يُولَّد بعد' : 'not generated')}>
 
+          <VTabBar group="voice" isDarkMode={isDarkMode} tabs={[
+            ['v', lang === 'ar' ? '🎙 الصوت' : '🎙 Voice', (clonedVoiceSample ? (lang === 'ar' ? 'استنساخ' : 'Clone') : ({ auto: lang === 'ar' ? 'آلي' : 'Auto', man: lang === 'ar' ? 'رجل' : 'Man', woman: lang === 'ar' ? 'امرأة' : 'Woman', child: lang === 'ar' ? 'طفل' : 'Child', cartoon: lang === 'ar' ? 'كرتون' : 'Cartoon' } as Record<string, string>)[selectedVoicePersona] || '') + ' · ' + (voiceEngine === 'gemini' ? 'Gemini' : voiceEngine === 'auto' ? (lang === 'ar' ? 'تلقائي' : 'Auto') : (lang === 'ar' ? 'مجاني' : 'Free'))],
+            ['p', lang === 'ar' ? '🎛 الأداء' : '🎛 Delivery', speed + 'x · ' + enthusiasm + ' · ' + voiceDepth],
+            ['a', lang === 'ar' ? '🎼 الأجواء' : '🎼 Ambience', (bgMusicEnabled ? '🎵' : '') + (enableAutoSfx ? '🔔' : '') || (lang === 'ar' ? 'بلا' : 'None')],
+            ['m', lang === 'ar' ? '🔊 المزيج' : '🔊 Mix', '✨ ' + [enableVocalClarity, enableBassBoost, enableStudioReverb, enableEloquenceEnhancer].filter(Boolean).length + '/4']
+          ]} />
+          <VPane group="voice" id="v" className="space-y-3.5">
           {/* 3D Glassmorphism Persona & Voice Cloning Suite */}
           <div className="space-y-2 select-none">
             <div className="flex items-center justify-between px-1">
@@ -4660,7 +4900,10 @@ export default function App() {
 
           <VoiceEngineRow engine={voiceEngine} setEngine={setVoiceEngine} onImport={handleImportVoice} onStop={handleStopGenerate} generating={isGenerating} server={ttsServer} setServer={setTtsServer} ar={lang === 'ar'} isDarkMode={isDarkMode} />
           <VoiceExtras engine={voiceEngine} pick={edgePick} setPick={setEdgePick} ar={lang === 'ar'} isDarkMode={isDarkMode} server={ttsServer} />
+          <SpeakersPanel text={inputText} server={ttsServer} engine={voiceEngine} target={edgePick?.target || (selectedDialect === 'ai_auto' ? 'ar_standard' : selectedDialect)} ar={lang === 'ar'} isDarkMode={isDarkMode} />
 
+          </VPane>
+          <VPane group="voice" id="p" className="space-y-3.5">
           <VoiceQuickPresets speed={speed} enthusiasm={enthusiasm} depth={voiceDepth} setSpeed={setSpeed} setEnthusiasm={setEnthusiasm} setDepth={setVoiceDepth} inputText={inputText} ar={lang === 'ar'} isDarkMode={isDarkMode} />
           <div className="text-[11px] font-black opacity-80 px-0.5">{lang === 'ar' ? '🎛️ ضبط الأداء الصوتي (السرعة · الحماس · العمق)' : '🎛️ Voice Adjustment Settings'}</div>
           {/* 3 Smooth Sliders */}
@@ -4683,7 +4926,7 @@ export default function App() {
                   <span className="inline-block min-w-[88px] text-center tabular-nums">{getSpeedLabel(speed)}</span>
                 </span>
               </div>
-              <VoiceSliderRow value={speed} onSet={setSpeed} min={0.5} max={2} sliderStep={0.05} btnStep={0.1} chips={[0.75, 1, 1.25, 1.5]} defaultValue={1} color="blue" fill="#3b82f6" isDarkMode={isDarkMode} ar={lang === 'ar'} name={lang === 'ar' ? 'السرعة' : 'speed'} fmt={(v) => `${v}x`} />
+              <VoiceSliderRow value={speed} onSet={setSpeed} min={0.5} max={2} sliderStep={0.05} btnStep={0.05} chips={[0.75, 1, 1.25, 1.5]} defaultValue={1} color="blue" fill="#3b82f6" isDarkMode={isDarkMode} ar={lang === 'ar'} name={lang === 'ar' ? 'السرعة' : 'speed'} fmt={(v) => `${v}x`} />
               <div className={`flex justify-between items-center text-[11px] font-bold select-none px-1 ${isDarkMode ? 'text-slate-400' : 'text-slate-600'}`}>
                 <span>0.5x {t.speedSlow}</span>
                 <span>2.0x {t.speedDynamic}</span>
@@ -4708,7 +4951,7 @@ export default function App() {
                   <span className="inline-block min-w-[110px] text-center tabular-nums">{enthusiasm}% {getEnthusiasmLabel(enthusiasm)}</span>
                 </span>
               </div>
-              <VoiceSliderRow value={enthusiasm} onSet={setEnthusiasm} min={0} max={100} sliderStep={1} btnStep={10} chips={[0, 25, 50, 75, 100]} defaultValue={50} color="indigo" fill="#6366f1" isDarkMode={isDarkMode} ar={lang === 'ar'} name={lang === 'ar' ? 'الحماس' : 'enthusiasm'} fmt={(v) => `${v}%`} />
+              <VoiceSliderRow value={enthusiasm} onSet={setEnthusiasm} min={0} max={100} sliderStep={1} btnStep={5} chips={[0, 25, 50, 75, 100]} defaultValue={50} color="indigo" fill="#6366f1" isDarkMode={isDarkMode} ar={lang === 'ar'} name={lang === 'ar' ? 'الحماس' : 'enthusiasm'} fmt={(v) => `${v}%`} />
               <div className={`flex justify-between items-center text-[11px] font-bold select-none px-1 ${isDarkMode ? 'text-slate-400' : 'text-slate-600'}`}>
                 <span className="whitespace-nowrap">0% {stripEmoji(t.enthusiasmCalm)}</span>
                 <span className="whitespace-nowrap">100% {stripEmoji(t.enthusiasmHigh)}</span>
@@ -4732,7 +4975,7 @@ export default function App() {
                   <span className="inline-block min-w-[110px] text-center tabular-nums">{voiceDepth}% {getVoiceDepthLabel(voiceDepth)}</span>
                 </span>
               </div>
-              <VoiceSliderRow value={voiceDepth} onSet={setVoiceDepth} min={0} max={100} sliderStep={1} btnStep={10} chips={[0, 25, 50, 75, 100]} defaultValue={50} color="cyan" fill="#06b6d4" isDarkMode={isDarkMode} ar={lang === 'ar'} name={lang === 'ar' ? 'العمق' : 'depth'} fmt={(v) => `${v}%`} />
+              <VoiceSliderRow value={voiceDepth} onSet={setVoiceDepth} min={0} max={100} sliderStep={1} btnStep={5} chips={[0, 25, 50, 75, 100]} defaultValue={50} color="cyan" fill="#06b6d4" isDarkMode={isDarkMode} ar={lang === 'ar'} name={lang === 'ar' ? 'العمق' : 'depth'} fmt={(v) => `${v}%`} />
               <div className={`flex justify-between items-center text-[11px] font-bold select-none px-1 ${isDarkMode ? 'text-slate-400' : 'text-slate-600'}`}>
                 <span>0% {t.depthNatural}</span>
                 <span>100% {t.depthCinematic}</span>
@@ -4749,6 +4992,8 @@ export default function App() {
           </div>
           <VoiceUndoBar speed={speed} enthusiasm={enthusiasm} depth={voiceDepth} setSpeed={setSpeed} setEnthusiasm={setEnthusiasm} setDepth={setVoiceDepth} ar={lang === 'ar'} />
 
+          </VPane>
+          <div className="sticky bottom-1 z-20">
           {/* Master Generation CTA Button with 3D Soft Shadow, 14px border radius and neon shine */}
           <button
             type="button"
@@ -4767,13 +5012,9 @@ export default function App() {
             )}
             <span>{isGenerating ? t.generatingVoiceBtn : t.generateVoiceBtn}</span>
           </button>
+          </div>
 
-          <details className={`rounded-2xl border ${isDarkMode ? 'border-slate-800 bg-slate-950/40' : 'border-slate-200 bg-slate-50/60'}`}>
-            <summary className="cursor-pointer select-none px-3 py-2.5 text-xs font-black flex items-center justify-between gap-2">
-              <span>🎼 {lang === 'ar' ? 'إضافات اختيارية: موسيقى · مؤثرات · تحسين الصوت' : 'Extras: music · effects · enhancement'}</span>
-              <span className="text-[10px] font-bold opacity-70 whitespace-nowrap">{[bgMusicEnabled && '🎵', enableAutoSfx && '🔔', (enableVocalClarity || enableBassBoost || enableStudioReverb || enableEloquenceEnhancer) && '🎚️'].filter(Boolean).join(' ') || (lang === 'ar' ? 'مغلقة' : 'off')}</span>
-            </summary>
-            <div className="p-2.5 space-y-4">
+          <VPane group="voice" id="a" className="space-y-4">
           <MixPresetsBar
             music={bgMusic} musicOn={bgMusicEnabled} setMusicOn={setBgMusicEnabled} setMusic={setBgMusic}
             sfxOn={enableAutoSfx} setSfxOn={setEnableAutoSfx} sfxVol={sfxVolumeScale} setSfxVol={handleSfxVolumeChange}
@@ -4998,6 +5239,8 @@ export default function App() {
             </MixFold>
           </div>
 
+          </VPane>
+          <VPane group="voice" id="m" className="space-y-4">
           {/* Optional Audio Effects Suite (نقاء الصوت، تضخيم الباس، صدى الاستوديو، تحسين الفصاحة بالذكاء الاصطناعي) */}
           <div className={`p-3.5 rounded-2xl border transition-all space-y-2.5 ${
             isDarkMode ? 'bg-slate-950/90 border-slate-800' : 'bg-slate-50 border-slate-200/80'
@@ -5027,7 +5270,11 @@ export default function App() {
           </div>
 
           <MixSummary persona={clonedVoiceSample ? 'clone' : selectedVoicePersona} speed={speed} musicOn={bgMusicEnabled} music={bgMusic} sfxOn={enableAutoSfx} sfxVol={sfxVolumeScale} pack={[enableVocalClarity, enableBassBoost, enableStudioReverb, enableEloquenceEnhancer].filter(Boolean).length} ar={lang === 'ar'} isDarkMode={isDarkMode} />
+          </VPane>
+          <VPane group="voice" id="a" className="space-y-4">
           <NatureLayer ar={lang === 'ar'} isDarkMode={isDarkMode} />
+          </VPane>
+          <VPane group="voice" id="m" className="space-y-4">
           <TemplatesBar
             ar={lang === 'ar'}
             isDarkMode={isDarkMode}
@@ -5056,44 +5303,14 @@ export default function App() {
             ]}
           />
           <AuditionTour ar={lang === 'ar'} isDarkMode={isDarkMode} />
-            </div>
-          </details>
+          </VPane>
+          </StepCard>
         </section>
 
         {/* ========================================================================= */}
         {/* 3. SECTION 3: المخرجات الذكية والتصدير (Smart Outputs)                    */}
         {/* ========================================================================= */}
-        <section className={`rounded-3xl p-4 sm:p-5 border transition-colors shadow-sm space-y-4 ${
-          isDarkMode ? 'bg-slate-900 border-slate-800' : 'bg-white border-slate-200/90'
-        }`}>
-          <div className="flex items-center justify-between">
-            <div className="flex items-center gap-2">
-              <span className={`w-6 h-6 rounded-full text-xs font-black flex items-center justify-center ${
-                isDarkMode ? 'bg-emerald-950 text-emerald-400 border border-emerald-800/40' : 'bg-emerald-100 text-emerald-600'
-              }`}>
-                3
-              </span>
-              <h2 className="text-sm font-extrabold">
-                {t.sec3Title}
-              </h2>
-            </div>
-            <div className="flex items-center gap-2">
-              {voiceResult && (
-                <span className={`text-[10px] font-mono font-bold px-2.5 py-0.5 rounded-full border ${
-                  isDarkMode
-                    ? 'text-emerald-400 bg-emerald-950/60 border-emerald-800/40'
-                    : 'text-emerald-600 bg-emerald-50 border-emerald-200'
-                }`}>
-                  {t.sec3ReadyBadge}
-                </span>
-              )}
-              {voiceResult?.engineUsed && (
-                <span className={`text-[10px] font-bold px-2.5 py-0.5 rounded-full border ${isDarkMode ? 'text-indigo-300 bg-indigo-950/60 border-indigo-800/40' : 'text-indigo-600 bg-indigo-50 border-indigo-200'}`}>
-                  {voiceResult.engineUsed === 'edge' ? (lang === 'ar' ? 'Edge مجاني' : 'Edge free') : voiceResult.engineUsed === 'gemini' ? 'Gemini' : voiceResult.engineUsed === 'imported' ? (lang === 'ar' ? 'مستورد' : 'Imported') : (lang === 'ar' ? 'Gemini + Edge' : 'Gemini + Edge')}
-                </span>
-              )}
-            </div>
-          </div>
+        <section className="space-y-3">
 
           {/* Error Alert with Retry */}
           {generationError && (
@@ -5220,15 +5437,39 @@ export default function App() {
 
           {/* Audio Waveform Player */}
           {voiceResult && (
-            <AndroidWaveformPlayer
-              audioUrl={voiceResult.audioBlobUrl}
-              duration={voiceResult.duration}
-              waveformPoints={voiceResult.waveformPoints}
-              isDarkMode={isDarkMode}
-            />
+            <Fold icon="🎧" isDarkMode={isDarkMode} title={lang === 'ar' ? 'المشغّل' : 'Player'}
+              summary={`${Math.floor((voiceResult.duration || 0) / 60)}:${String(Math.floor((voiceResult.duration || 0) % 60)).padStart(2, '0')}`}>
+              <AndroidWaveformPlayer
+                audioUrl={voiceResult.audioBlobUrl}
+                duration={voiceResult.duration}
+                waveformPoints={voiceResult.waveformPoints}
+                isDarkMode={isDarkMode}
+              />
+            </Fold>
           )}
 
           {/* AI Multi-Image Scene Sequence Album & Horizontal Swipe Gallery */}
+          <StepCard id="scenes" icon="🖼️" isDarkMode={isDarkMode} title={lang === 'ar' ? 'المشاهد' : 'Scenes'}
+            summary={sceneItems.length ? `${sceneItems.length} ${lang === 'ar' ? 'مشهد' : 'scenes'}` : (lang === 'ar' ? 'بلا مشاهد' : 'no scenes')}>
+          <SceneLayoutPanel
+            lang={lang}
+            isDarkMode={isDarkMode}
+            scenes={sceneItems}
+            total={resolveEffectiveDuration(voiceResult?.duration, voiceResult?.srtContent, inputText, speed, calibratedWordsPerSec)}
+            estimated={!((voiceResult?.duration || 0) > 1 || !!voiceResult?.srtContent?.includes('-->'))}
+            locked={sceneItems[0]?.manual === true}
+            onApply={(durs) => {
+              const T = Math.max(1, Math.round(resolveEffectiveDuration(voiceResult?.duration, voiceResult?.srtContent, inputText, speed, calibratedWordsPerSec)));
+              const next = layoutScenes(sceneItems, durs, T, makeNarration(voiceResult?.srtContent, inputText, T));
+              setSceneItems(next);
+              setActiveSceneIndex((p) => Math.min(p, Math.max(0, next.length - 1)));
+              showToast(lang === 'ar' ? `✅ طُبّق التخطيط: ${next.length} مشهد` : `✅ Layout applied: ${next.length} scenes`);
+            }}
+            onUnlock={() => {
+              setSceneItems(sceneItems.map(({ manual, ...rest }) => rest as SceneItem));
+              showToast(lang === 'ar' ? 'عاد التوزيع التلقائي (يعمل عند تغيّر الصوت أو النص)' : 'Auto split restored');
+            }}
+          />
           <ErrorBoundary scope="StoryboardAlbum">
             <div id="hfd-scene-album" className={`p-3.5 sm:p-4 rounded-3xl border transition-all space-y-3 animate-in fade-in slide-in-from-bottom-2 ${
               isDarkMode ? 'bg-slate-900 border-slate-800' : 'bg-slate-50/90 border-slate-200'
@@ -5410,7 +5651,7 @@ export default function App() {
                           { key: 'studio', icon: '🖼️', label: lang === 'ar' ? 'استوديو' : 'Gallery', cls: 'text-zinc-200 border-zinc-700/60', on: () => sceneImageInputRef.current?.click() },
                           { key: 'swap', icon: '🔄', label: lang === 'ar' ? 'تبديل' : 'Swap', cls: 'text-emerald-300 border-emerald-700/50', on: () => handleSwapSceneImage(sceneItems[activeSceneIndex]?.sceneIndex || activeSceneIndex + 1) },
                           { key: 'retry', icon: '↻', label: lang === 'ar' ? 'إعادة' : 'Retry', cls: 'text-sky-300 border-sky-700/50', on: () => handleRetrySingleScene(activeSceneIndex) },
-                          { key: 'download', icon: '📥', label: lang === 'ar' ? `تحميل #${currentScene?.sceneIndex || 1}` : `Save #${currentScene?.sceneIndex || 1}`, cls: 'text-purple-200 border-purple-700/50', on: () => currentScene?.imageUrl && downloadScene(currentScene) },
+                          { key: 'download', icon: '📥', label: lang === 'ar' ? `تنزيل ${currentScene?.sceneIndex || 1}` : `Save #${currentScene?.sceneIndex || 1}`, cls: 'text-purple-200 border-purple-700/50', on: () => currentScene?.imageUrl && downloadScene(currentScene) },
                           { key: 'text', icon: '✍️', label: lang === 'ar' ? 'نص' : 'Text', cls: 'text-amber-300 border-amber-700/50', on: () => setShowImgText((x: boolean) => !x) }
                         ].map((b) => (
                           <button
@@ -5424,6 +5665,36 @@ export default function App() {
                           </button>
                         ))}
                       </div>
+
+                      {currentScene && (
+                        <SceneVideoPanel
+                          lang={lang}
+                          isDarkMode={isDarkMode}
+                          scene={currentScene}
+                          busy={!!currentScene.isLoading}
+                          onPhone={(f) => handleSceneVideoFile(activeSceneIndex, f)}
+                          onStock={(q) => handleMotionSingle(activeSceneIndex, q)}
+                          onStart={(n) => setSceneItems((prev) => prev.map((s, k) => (k === activeSceneIndex ? { ...s, videoStart: n } : s)))}
+                          onRemove={() => setSceneItems((prev) => prev.map((s, k) => (k === activeSceneIndex ? { ...s, videoUrl: undefined, videoStart: undefined, stockId: undefined, genSource: undefined } : s)))}
+                        />
+                      )}
+                      {currentScene && (
+                        <AiVideoPanel
+                          lang={lang}
+                          isDarkMode={isDarkMode}
+                          scene={currentScene}
+                          busy={!!currentScene.isLoading}
+                          onGenerate={(p) => handleAiVideo(activeSceneIndex, p)}
+                        />
+                      )}
+                      <UnifiedImage
+                        ar={lang === 'ar'}
+                        isDarkMode={isDarkMode}
+                        scenes={sceneItems}
+                        activeIndex={activeSceneIndex}
+                        onApply={handleApplyUnifiedImage}
+                        onToast={showToast}
+                      />
 
                       {showImgText && currentScene && (
                         <ImageTextEditor
@@ -5752,7 +6023,7 @@ export default function App() {
                       )}
                       
                       {sceneItems[activeSceneIndex]?.videoUrl && !sceneItems[activeSceneIndex].isLoading && (
-                        <video key={sceneItems[activeSceneIndex].videoUrl} src={sceneItems[activeSceneIndex].videoUrl} onError={() => { setSceneItems((prev) => prev.map((x, k) => (k === activeSceneIndex ? { ...x, videoUrl: undefined } : x))); showToast(lang === 'ar' ? 'تعذّر تحميل فيديو المشهد، عُرضت صورته الثابتة' : 'Scene video unavailable, showing its still image'); }} autoPlay loop muted playsInline className="absolute inset-0 w-full h-full object-cover" />
+                        <video key={sceneItems[activeSceneIndex].videoUrl} src={sceneItems[activeSceneIndex].videoUrl} onError={() => { setSceneItems((prev) => prev.map((x, k) => (k === activeSceneIndex ? { ...x, videoUrl: undefined } : x))); showToast(lang === 'ar' ? 'تعذّر تحميل فيديو المشهد، عُرضت صورته الثابتة' : 'Scene video unavailable, showing its still image'); }} onLoadedMetadata={(e) => { const st = sceneItems[activeSceneIndex]?.videoStart || 0; if (st > 0) { try { (e.currentTarget as HTMLVideoElement).currentTime = st; } catch {} } }} autoPlay loop muted playsInline className="absolute inset-0 w-full h-full object-cover" />
                       )}
                       
                       {/* شارة التوقيت البنفسجية المصلحة - تظهر تدفق الوقت الصحيح (بداية -> نهاية) */}
@@ -5764,6 +6035,7 @@ export default function App() {
                         <div className="absolute inset-x-2 flex justify-center pointer-events-none" style={{ top: `${(IMG_TEXT_Y[sceneItems[activeSceneIndex].overlay!.pos as keyof typeof IMG_TEXT_Y] ?? 0.58) * 100}%`, transform: 'translateY(-50%)' }}>
                           <span
                             className={`text-center font-bold leading-snug px-2 py-0.5 rounded-lg whitespace-pre-wrap ${sceneItems[activeSceneIndex].overlay!.band ? 'bg-slate-950/60' : ''} ${sceneItems[activeSceneIndex].overlay!.size === 'L' ? 'text-lg' : sceneItems[activeSceneIndex].overlay!.size === 'S' ? 'text-[11px]' : 'text-sm'}`}
+                            dir="auto"
                             style={{ color: sceneItems[activeSceneIndex].overlay!.color, textShadow: '0 1px 3px #000, 0 0 2px #000' }}
                           >{sceneItems[activeSceneIndex].overlay!.text}</span>
                         </div>
@@ -5889,6 +6161,7 @@ export default function App() {
 
             </div>
           </ErrorBoundary>
+          </StepCard>
 
           {/* Placeholder when no audio yet */}
           {!voiceResult && !isGenerating && (
@@ -5908,35 +6181,40 @@ export default function App() {
             </div>
           )}
 
-          {/* Subtitles & Video Render Setting Toggle Bar */}
-          <div className={`p-1.5 rounded-2xl border grid grid-cols-6 gap-1 select-none ${
-            isDarkMode ? 'bg-slate-950/70 border-slate-800' : 'bg-slate-50 border-slate-200/80'
-          }`}>
-            <div className="col-span-6 text-[11px] font-black opacity-80 px-1">{lang === 'ar' ? '🎬 إعدادات الفيديو' : '🎬 Video settings'}</div>
-            {(() => {
+          {/* بطاقة الفيديو: ثلاثة تبويبات */}
+          <StepCard id="video" icon="🎬" isDarkMode={isDarkMode} title={lang === 'ar' ? 'الفيديو' : 'Video'}
+            summary={[aspectSel, subLangs.join('+'), hook.on ? '🪝' : '', intro.on && !hook.on ? '🎞' : '', outro.on ? '🔚' : ''].filter(Boolean).join(' · ')}>
+          <VTabBar isDarkMode={isDarkMode} tabs={[['look', lang === 'ar' ? '🎨 الشكل' : '🎨 Look'], ['open', lang === 'ar' ? '🎞 الافتتاح' : '🎞 Open'], ['brand', lang === 'ar' ? '💧 العلامة' : '💧 Brand']]} />
+          {(() => {
               const cls = (span: number, on: boolean, tone: string) =>
-                `${span === 4 ? 'col-span-4' : span === 3 ? 'col-span-3' : 'col-span-2'} w-full min-h-[34px] justify-center px-1 rounded-lg text-[10px] font-black whitespace-nowrap overflow-hidden transition-all active:scale-95 flex items-center gap-1 border ${
+                `${span === 6 ? 'col-span-6' : span === 4 ? 'col-span-4' : span === 3 ? 'col-span-3' : 'col-span-2'} w-full min-h-[34px] justify-center px-1 rounded-lg text-[10px] font-black whitespace-nowrap overflow-hidden transition-all active:scale-95 flex items-center gap-1 border ${
                   on ? (tone === 'amber' ? 'bg-amber-500/20 border-amber-400/70 text-amber-600 dark:text-amber-300' : tone === 'emerald' ? 'bg-emerald-500/20 border-emerald-400/70 text-emerald-600 dark:text-emerald-300' : 'bg-blue-500/20 border-blue-400/70 text-blue-600 dark:text-cyan-300')
                       : 'bg-slate-500/10 border-slate-400/30 text-slate-500 dark:text-slate-400'
                 }`;
               const sizeLbl = subtitleSize === 'normal' ? (lang === 'ar' ? 'عادي' : 'Normal') : subtitleSize === 'large' ? (lang === 'ar' ? 'كبير' : 'Large') : (lang === 'ar' ? 'ضخم' : 'XL');
               const toggles = [
-                { k: 'subs', span: 2, on: showVideoSubtitles, icon: '💬', label: lang === 'ar' ? 'الترجمة' : 'Subs', title: lang === 'ar' ? 'طباعة الترجمة على الفيديو' : 'Burn subtitles on video', act: () => setShowVideoSubtitles(!showVideoSubtitles) },
-                { k: 'size', span: 2, on: true, icon: '🔠', label: (lang === 'ar' ? 'الحجم: ' : 'Size: ') + sizeLbl, title: lang === 'ar' ? 'حجم الترجمة' : 'Subtitle size', act: () => { const n = subtitleSize === 'normal' ? 'large' : subtitleSize === 'large' ? 'xl' : 'normal'; setSubtitleSize(n); try { localStorage.setItem('hfd_sub_size', n); } catch {} } },
+                { k: 'subs', span: 2, on: showVideoSubtitles, icon: '💬', label: lang === 'ar' ? 'إظهار الترجمة' : 'Show subs', title: lang === 'ar' ? 'طباعة الترجمة على الفيديو' : 'Burn subtitles on video', act: () => setShowVideoSubtitles(!showVideoSubtitles) },
+                { k: 'size', span: 2, on: true, icon: '🔠', label: sizeLbl, title: lang === 'ar' ? 'حجم الترجمة' : 'Subtitle size', act: () => { const n = subtitleSize === 'normal' ? 'large' : subtitleSize === 'large' ? 'xl' : 'normal'; setSubtitleSize(n); try { localStorage.setItem('hfd_sub_size', n); } catch {} } },
                 { k: 'wave', span: 2, on: showWaveform, icon: '🎚️', label: lang === 'ar' ? (showWaveform ? 'الموجات' : 'بلا موجات') : (showWaveform ? 'Waves' : 'No waves'), title: lang === 'ar' ? 'إظهار الموجات الصوتية' : 'Show waveform', act: () => { const n = !showWaveform; setShowWaveform(n); try { localStorage.setItem('hfd_show_wave', n ? '1' : '0'); } catch {} } },
                 { k: 'timer', span: 2, on: showTimer, icon: '⏱️', label: lang === 'ar' ? (showTimer ? 'العدّاد' : 'بلا عدّاد') : (showTimer ? 'Timer' : 'No timer'), title: lang === 'ar' ? 'إظهار العدّاد' : 'Show timer', act: () => { const n = !showTimer; setShowTimer(n); try { localStorage.setItem('hfd_show_timer', n ? '1' : '0'); } catch {} } },
                 { k: 'motion', span: 4, on: motionMode !== 'off', icon: '🎬', label: (lang === 'ar' ? 'الحركة: ' : 'Motion: ') + motionLabel(motionMode, lang === 'ar'), title: lang === 'ar' ? 'حركة الصور في الفيديو المصدَّر (تقريب وتحريك)، لا تظهر في المعاينة' : 'Image motion in exported video', act: () => setMotion(nextMotion(motionMode)) }
               ];
-              const langNames: Record<string, string> = { ar: lang === 'ar' ? '🌐 أصلي' : '🌐 Original', fr: lang === 'ar' ? 'فرنسي' : 'French', en: lang === 'ar' ? 'إنجليزي' : 'English' };
+              const langNames: Record<string, string> = { ar: lang === 'ar' ? 'أصلي' : 'Orig', fr: 'FR', en: 'EN', ta: lang === 'ar' ? 'عربي' : 'AR' };
               return (
                 <>
-                  {toggles.map((b) => (
-                    <button key={b.k} type="button" title={b.title} onClick={b.act} className={cls(b.span, b.on, 'blue')}>
+                  <VPane id="look" className={`p-1.5 rounded-2xl border grid grid-cols-6 gap-1 select-none ${
+            isDarkMode ? 'bg-slate-950/70 border-slate-800' : 'bg-slate-50 border-slate-200/80'
+          }`}>
+                  <div className="col-span-6"><VTabBar group="look" isDarkMode={isDarkMode} tabs={[['t', lang === 'ar' ? '🔤\nالترجمة' : '🔤\nSubs'], ['v', lang === 'ar' ? '📐\nالعرض' : '📐\nView']]} /></div>
+                  <VPane group="look" id="t" className="col-span-6 grid grid-cols-6 gap-1">
+                  {toggles.filter((b) => b.k === 'subs' || b.k === 'size').map((b) => (
+                    <button key={b.k} type="button" title={b.title} onClick={b.act} className={cls(3, b.on, 'blue')}>
                       <span>{b.icon}</span><span className="truncate">{b.label}</span>
                     </button>
                   ))}
                   <div className="col-span-6 text-[10px] font-black opacity-70 px-1 pt-0.5">{lang === 'ar' ? '🌐 لغات الترجمة المطبوعة (أي دمج)' : '🌐 Printed subtitle languages'}</div>
-                  {(['ar', 'fr', 'en'] as SubLang[]).map((l) => {
+                  <div className="col-span-6 flex gap-1">
+                  {(['ar', 'fr', 'en', 'ta'] as SubLang[]).map((l) => {
                     const on = subLangs.includes(l);
                     return (
                       <button
@@ -5946,7 +6224,7 @@ export default function App() {
                         onClick={() => {
                           const n = on ? subLangs.filter((x: SubLang) => x !== l) : [...subLangs, l];
                           if (!n.length) return;
-                          const o = (['ar', 'fr', 'en'] as SubLang[]).filter((x: SubLang) => n.includes(x));
+                          const o = (['ar', 'fr', 'en', 'ta'] as SubLang[]).filter((x: SubLang) => n.includes(x));
                           setSubLangs(o);
                           saveSubLangs(o);
                         }}
@@ -5956,15 +6234,71 @@ export default function App() {
                       </button>
                     );
                   })}
+                  </div>
+                  <div className="col-span-6 text-[10px] font-black opacity-70 px-1 pt-0.5">{lang === 'ar' ? '🎨 شكل الترجمة (المعاينة والتصدير)' : '🎨 Subtitle style'}</div>
+                  {SUB_STYLES.map((st) => (
+                    <button
+                      key={st.id}
+                      type="button"
+                      onClick={() => { setSubStyle(st.id); setSubStyleId(st.id); }}
+                      style={{ background: st.fill || '#1e293b', color: st.color, textShadow: st.fill ? 'none' : '0 0 3px #000, 0 0 3px #000' }}
+                      className={`col-span-2 min-h-[34px] rounded-lg border-2 px-1 text-[11px] font-black truncate active:scale-95 ${subStyleId === st.id ? 'border-emerald-400' : 'border-transparent'}`}
+                    >{st.label}</button>
+                  ))}
+                  </VPane>
+                  <VPane group="look" id="v" className="col-span-6 grid grid-cols-6 gap-1">
+                  {toggles.filter((b) => b.k !== 'subs' && b.k !== 'size').map((b) => (
+                    <button key={b.k} type="button" title={b.title} onClick={b.act} className={cls(b.k === 'motion' ? 6 : 3, b.on, 'blue')}>
+                      <span>{b.icon}</span><span className="truncate">{b.label}</span>
+                    </button>
+                  ))}
+                  <div className="col-span-6 text-[10px] font-black opacity-70 px-1 pt-0.5">{lang === 'ar' ? '📐 مقاس الفيديو · 🔊 الصوت' : '📐 Aspect · 🔊 Audio'}</div>
+                  <div className="col-span-6 grid grid-cols-6 gap-1.5">
+                    {ASPECTS.map((a) => (
+                      <button
+                        key={a.id}
+                        type="button"
+                        onClick={() => { setAspectId(a.id); setAspectSel(a.id); }}
+                        className={`col-span-1 min-h-[34px] rounded-lg border-2 text-[10px] font-black active:scale-95 ${aspectSel === a.id ? 'border-emerald-400 bg-emerald-500/20 text-emerald-600 dark:text-emerald-300' : 'border-slate-400/30 bg-slate-500/10 text-slate-500 dark:text-slate-400'}`}
+                      >{a.label}</button>
+                    ))}
+                    <button
+                      type="button"
+                      title={lang === 'ar' ? 'تثبيت مستوى الصوت عند ' + LOUD_TARGET + ' LUFS داخل تصدير MP4' : 'Normalize loudness in MP4 export'}
+                      onClick={() => { const n = !loudSel; setLoudOn(n); setLoudSel(n); }}
+                      className={`col-span-2 min-h-[34px] rounded-lg border-2 text-[10px] font-black active:scale-95 truncate px-1 ${loudSel ? 'border-emerald-400 bg-emerald-500/20 text-emerald-600 dark:text-emerald-300' : 'border-slate-400/30 bg-slate-500/10 text-slate-500 dark:text-slate-400'}`}
+                    >🔊 {loudSel ? (lang === 'ar' ? 'مثبّت' : 'Norm') : (lang === 'ar' ? 'بلا تثبيت' : 'Off')}</button>
+                  </div>
+                  {aspMis.length > 0 && (
+                    <div className="col-span-6 rounded-lg border border-amber-500/50 bg-amber-500/10 p-1.5 space-y-1">
+                      <div className="text-[10px] font-black text-amber-400 leading-snug">{lang === 'ar' ? `⚠ ${aspMis.length} صورة مولَّدة بمقاس غير ${aspectSel}؛ قد تُقصّ أو تتمدد في الفيديو.` : `⚠ ${aspMis.length} image(s) were made for another aspect than ${aspectSel}.`}</div>
+                      <button type="button" onClick={regenMismatch} className="w-full min-h-[34px] rounded-lg bg-amber-600 text-white text-[11px] font-black active:scale-95">
+                        {aspBusy ? (lang === 'ar' ? `⏳ ${aspBusy} (اضغط للإيقاف)` : `⏳ ${aspBusy} (tap to stop)`) : (lang === 'ar' ? `🔄 أعيد توليدها بمقاس ${aspectSel} (${aspMis.length} طلب مجاني)` : `🔄 Regenerate for ${aspectSel} (${aspMis.length} free requests)`)}
+                      </button>
+                    </div>
+                  )}
+                  </VPane>
+                  </VPane>
+                  <VPane id="open">
+                  <VTabBar group="open" isDarkMode={isDarkMode} tabs={[['hook', lang === 'ar' ? '🪝 الهوك' : '🪝 Hook'], ['io', lang === 'ar' ? '🎞 مقدمة وختام' : '🎞 Intro/Outro']]} />
+                  <VPane group="open" id="hook"><HookBox ar={lang === 'ar'} isDarkMode={isDarkMode} text={inputText} hook={hook} onChange={setHook} sceneImgs={sceneItems.map((s: any) => s.imageUrl).filter(Boolean)} /></VPane>
+                  <VPane group="open" id="io" className={`p-1.5 rounded-2xl border grid grid-cols-6 gap-1 select-none ${
+            isDarkMode ? 'bg-slate-950/70 border-slate-800' : 'bg-slate-50 border-slate-200/80'
+          }`}>
+                  {hook.on ? (
+                    <div className="col-span-6 text-[10px] opacity-70 px-1 leading-snug">{lang === 'ar' ? '🎞 المقدمة معطّلة تلقائياً لأن الهوك مفعّل.' : '🎞 Intro is off while the hook is on.'}</div>
+                  ) : (
+                    <>
                   <div className="col-span-6 text-[10px] font-black opacity-70 px-1 pt-0.5">{lang === 'ar' ? '🎞 مقدمة الفيديو (مشهد 0، تظهر في تصدير MP4)' : '🎞 Video intro (scene 0, MP4 export)'}</div>
                   <button
                     type="button"
                     title={lang === 'ar' ? 'بطاقة افتتاح 3 ثوانٍ قبل الصوت' : '3s title card before audio'}
                     onClick={() => { const n = { ...intro, on: !intro.on }; setIntro(n); saveIntro(n); }}
-                    className={cls(2, intro.on, 'amber')}
+                    className={cls(4, intro.on, 'amber')}
                   >
                     <span>🎞</span><span className="truncate">{intro.on ? (lang === 'ar' ? 'مفعّلة' : 'On') : (lang === 'ar' ? 'معطّلة' : 'Off')}</span>
                   </button>
+                  <FieldBox grid value={intro.title} ar={lang === 'ar'} isDarkMode={isDarkMode} onClear={() => { const n = { ...intro, title: '' }; setIntro(n); saveIntro(n); }}>
                   <input
                     type="text"
                     value={intro.title}
@@ -5972,13 +6306,68 @@ export default function App() {
                     disabled={!intro.on}
                     placeholder={lang === 'ar' ? 'العنوان (فارغ = أول جملة)' : 'Title (empty = first sentence)'}
                     onChange={(e: React.ChangeEvent<HTMLInputElement>) => { const n = { ...intro, title: e.target.value }; setIntro(n); saveIntro(n); }}
-                    className={`col-span-4 w-full min-w-0 min-h-[34px] rounded-lg border px-2 py-1 text-[10px] disabled:opacity-40 ${isDarkMode ? 'bg-slate-950 border-slate-700 text-slate-100' : 'bg-white border-slate-300 text-slate-900'}`}
+                    className={`w-full min-w-0 min-h-[34px] rounded-lg border px-2 py-1 text-[10px] disabled:opacity-40 ${isDarkMode ? 'bg-slate-950 border-slate-700 text-slate-100' : 'bg-white border-slate-300 text-slate-900'}`}
                   />
+                  </FieldBox>
+                    </>
+                  )}
+                  <div className="col-span-6 text-[10px] font-black opacity-70 px-1 pt-0.5">{lang === 'ar' ? '🔚 ختام الفيديو (بعد الصوت)' : '🔚 Video outro (after audio)'}</div>
+                  <button
+                    type="button"
+                    title={lang === 'ar' ? 'بطاقة ختام 3 ثوانٍ بعد انتهاء الصوت' : '3s end card after audio'}
+                    onClick={() => { const n = { ...outro, on: !outro.on }; setOutro(n); saveOutro(n); }}
+                    className={cls(4, outro.on, 'amber')}
+                  >
+                    <span>🔚</span><span className="truncate">{outro.on ? (lang === 'ar' ? 'مفعّل' : 'On') : (lang === 'ar' ? 'معطّل' : 'Off')}</span>
+                  </button>
+                  <FieldBox grid value={outro.title} ar={lang === 'ar'} isDarkMode={isDarkMode} onClear={() => { const n = { ...outro, title: '' }; setOutro(n); saveOutro(n); }}>
+                  <input
+                    type="text"
+                    value={outro.title}
+                    maxLength={60}
+                    disabled={!outro.on}
+                    placeholder={lang === 'ar' ? 'مثال: تابعنا ليصلك الجديد' : 'e.g. Follow for more'}
+                    onChange={(e: React.ChangeEvent<HTMLInputElement>) => { const n = { ...outro, title: e.target.value }; setOutro(n); saveOutro(n); }}
+                    className={`w-full min-w-0 min-h-[34px] rounded-lg border px-2 py-1 text-[10px] disabled:opacity-40 ${isDarkMode ? 'bg-slate-950 border-slate-700 text-slate-100' : 'bg-white border-slate-300 text-slate-900'}`}
+                  />
+                  </FieldBox>
+                  </VPane>
+                  </VPane>
                 </>
               );
             })()}
-          </div>
-
+          <VPane id="brand" className="space-y-1.5">
+          <VTabBar group="brand" isDarkMode={isDarkMode} tabs={[['cta', lang === 'ar' ? '🔔\nالاشتراك' : '🔔\nSubscribe'], ['wm', lang === 'ar' ? '💧\nالعلامة' : '💧\nMark'], ['more', lang === 'ar' ? '🎁\nالغلاف\nSRT' : '🎁\nCover\nSRT']]} />
+          <VPane group="brand" id="cta"><CtaBox ar={lang === 'ar'} isDarkMode={isDarkMode} /></VPane>
+          {(() => {
+            const pep = { ar: lang === 'ar', isDarkMode, onToast: showToast, srt: voiceResult?.srtContent || '', coverSrc: sceneItems[0]?.imageUrl || '', coverTitle: intro.title.trim() || autoIntroTitle(inputText) };
+            return (
+              <>
+                <VPane group="brand" id="wm"><PublishExtras {...pep} part="wm" /></VPane>
+                <VPane group="brand" id="more"><PublishExtras {...pep} part="more" /></VPane>
+              </>
+            );
+          })()}
+          </VPane>
+          </StepCard>
+          <StepCard id="publish" icon="🚀" isDarkMode={isDarkMode} title={lang === 'ar' ? 'النشر' : 'Publish'}
+            summary={isExportingVideo ? (lang === 'ar' ? 'جارٍ التصدير…' : 'exporting…') : voiceResult ? (lang === 'ar' ? 'جاهز للتصدير' : 'ready') : (lang === 'ar' ? 'ولّد الصوت أولاً' : 'make voice first')}>
+          <ProduceBar
+            ar={lang === 'ar'}
+            isDarkMode={isDarkMode}
+            busy={isGenerating || isGeneratingScenes || isExportingVideo}
+            onToast={showToast}
+            text={inputText}
+            hasVoice={!!voiceResult}
+            sceneTotal={sceneItems.length}
+            sceneMissing={sceneItems.filter((s: SceneItem) => !s.imageUrl && !s.videoUrl).length}
+            voiceEngine={voiceEngine}
+            ttsServer={ttsServer}
+            extraSubLangs={subLangs.filter((l: SubLang) => l !== 'ar').length}
+            introOn={intro.on && !hook.on}
+            estSec={() => resolveEffectiveDuration(voiceResult?.duration, voiceResult?.srtContent, inputText, speed, calibratedWordsPerSec)}
+            api={produceApi}
+          />
           {/* Enhanced Compact Export Grid (Space-saving responsive 6-button bar without MP3 redundancy) */}
           <div className="grid grid-cols-12 gap-1.5 sm:gap-2 pt-1 select-none [&>*]:col-span-3 [&>*:nth-child(-n+3)]:col-span-4">
             {/* 1. Preview Overlay Button (معاينة الفيديو وتدقيق التزامن) */}
@@ -6144,6 +6533,7 @@ export default function App() {
             );
           })()}
           {voiceResult && <SocialMetaBox text={voiceResult.txtContent} ar={lang === 'ar'} isDarkMode={isDarkMode} onToast={showToast} />}
+          </StepCard>
         </section>
 
         {/* Bottom Clean System Status Bar (Non-overlapping, dedicated row) */}
@@ -6247,9 +6637,12 @@ export default function App() {
           isEducationMode={isEducationMode}
           educationValueType={educationValueType}
           onTriggerExport={handleDownloadVideo}
+          islamicShowText={islamicShowText}
           isExportingVideo={isExportingVideo}
           videoProgress={videoProgress}
           lang={lang}
+          aspectId={aspectSel}
+          onSubLangsChange={(l: SubLang[]) => setSubLangs(l)}
         />
       )}
 

@@ -121,7 +121,10 @@ export const VoiceEngineRow = (p: RowProps) => {
           }`}
         >
           <Upload className="w-4 h-4" />
-          {p.ar ? 'استيراد ملف صوت (mp3 / wav / m4a)' : 'Import audio file (mp3 / wav / m4a)'}
+          <span className="flex flex-col items-center leading-tight">
+            <span>{p.ar ? 'استيراد ملف صوت' : 'Import audio file'}</span>
+            <span dir="ltr" className="text-[10px] font-medium opacity-70">mp3 / wav / m4a</span>
+          </span>
         </button>
       )}
       {p.setServer && <TtsServerSheet open={sheet} onClose={() => setSheet(false)} server={p.server || 'auto'} setServer={p.setServer} ar={p.ar} isDarkMode={p.isDarkMode} />}

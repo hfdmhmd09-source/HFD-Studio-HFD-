@@ -33,7 +33,7 @@ export async function fetchStoryboard(
   texts: string[],
   islamic: boolean,
   signal?: AbortSignal,
-  opts?: { shots?: number[]; story?: boolean; people?: boolean }
+  opts?: { shots?: number[]; story?: boolean; people?: boolean; server?: string }
 ): Promise<{ guide: SbGuide; scenes: SbScene[] }> {
   let guide: SbGuide | undefined;
   const scenes: SbScene[] = [];
@@ -41,7 +41,7 @@ export async function fetchStoryboard(
     const res = await fetch('/api/storyboard-director', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ scenes: texts.slice(i, i + CHUNK), islamic, guide, shots: opts?.shots?.slice(i, i + CHUNK), story: opts?.story, people: opts?.people }),
+      body: JSON.stringify({ scenes: texts.slice(i, i + CHUNK), islamic, guide, shots: opts?.shots?.slice(i, i + CHUNK), story: opts?.story, people: opts?.people, server: opts?.server }),
       signal
     });
     const ct = String(res.headers.get('content-type') || '').split(';')[0];
