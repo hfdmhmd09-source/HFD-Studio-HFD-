@@ -57,6 +57,7 @@ export interface SceneItem {
   bgPalette?: number;
   overlay?: import('./imageText').ImageText; // نص مكتوب على صورة المشهد
   videoStart?: number; // ثانية بداية مقطع فيديو المشهد
+  localVideoKey?: string; // مفتاح نسخة فيديو الهاتف المحفوظة في IndexedDB
   manual?: boolean; // تخطيط يدوي: لا يعيد التطبيق توزيع المشاهد تلقائياً
 }
 

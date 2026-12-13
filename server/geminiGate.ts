@@ -54,6 +54,11 @@ function rollDay() {
   const d = pacific(Date.now()).day;
   if (d !== S.day) { S.day = d; S.counts = {}; save(); }
 }
+// طلب رفضه Google بسبب الازدحام (503) لم يُعالَج: نسترجع عدّه
+function uncount(apiKey: string, kind: Kind) {
+  const c = S.counts[fp(apiKey)];
+  if (c && c[kind] > 0) { c[kind]--; save(); }
+}
 function count(apiKey: string, kind: Kind, rejected = false) {
   rollDay();
   const c = (S.counts[fp(apiKey)] ||= zero());
@@ -87,6 +92,9 @@ export class QuotaBlockedError extends Error {
   constructor(msg: string) { super(msg); this.name = 'QuotaBlockedError'; }
 }
 
+const is503 = (e: any): boolean =>
+  e?.status === 503 || e?.code === 503 || /\b503\b|UNAVAILABLE|high demand|overload/i.test(String(e?.message || e || ''));
+
 const is429 = (e: any): boolean =>
   e?.status === 429 || e?.code === 429 || /\b429\b|RESOURCE_EXHAUSTED/i.test(String(e?.message || e || ''));
 
@@ -118,6 +126,7 @@ export function gatedAI(apiKey: string): any {
     try {
       return await models.generateContent({ ...params, config: { ...(params?.config || {}), abortSignal } });
     } catch (e: any) {
+      if (is503(e)) uncount(apiKey, kindOf(model));
       if (is429(e)) {
         const ms = parseBlockMs(String(e?.message || e));
         block(apiKey, model, ms);

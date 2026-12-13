@@ -3,7 +3,7 @@ import React, { useState } from 'react';
 /* قوالبي: حفظ إعدادات الإنتاج باسم وتطبيقها بضغطة. عام: يعمل على سجل حقول {مفتاح، قراءة، كتابة} يمرّره التطبيق (لا النص ولا الصور ولا المفاتيح) */
 export interface TplField { k: string; get: () => any; set: (v: any) => void }
 interface Tpl { name: string; at: number; data: Record<string, any> }
-interface Props { fields: TplField[]; ar: boolean; isDarkMode: boolean; onToast?: (m: string) => void }
+interface Props { fields: TplField[]; ar: boolean; isDarkMode: boolean; onToast?: (m: string) => void; onApply?: () => void }
 
 const KEY = 'hfd_templates_v1';
 const MAX = 20;
@@ -15,7 +15,7 @@ const load = (): Tpl[] => {
 };
 const store = (l: Tpl[]) => { try { localStorage.setItem(KEY, JSON.stringify(l)); } catch {} };
 
-export const TemplatesBar = ({ fields, ar, isDarkMode, onToast }: Props) => {
+export const TemplatesBar = ({ fields, ar, isDarkMode, onToast, onApply }: Props) => {
   const [open, setOpen] = useState(false);
   const [list, setList] = useState<Tpl[]>(load);
   const [name, setName] = useState('');
@@ -32,6 +32,7 @@ export const TemplatesBar = ({ fields, ar, isDarkMode, onToast }: Props) => {
   };
   const apply = (t: Tpl) => {
     let ok = 0;
+    onApply?.();
     fields.forEach((f) => {
       if (!(f.k in t.data)) return;
       const v = t.data[f.k];

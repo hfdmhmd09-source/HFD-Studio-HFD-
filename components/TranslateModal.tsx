@@ -209,8 +209,8 @@ export const TranslateModal: React.FC<Props> = ({ isOpen, onClose, lang, isDarkM
 
           {res && (
             <div className={`p-2 rounded-xl border space-y-1.5 ${res.warn ? (isDarkMode ? 'bg-amber-950/40 border-amber-600/50' : 'bg-amber-50 border-amber-300') : (isDarkMode ? 'bg-emerald-950/40 border-emerald-700/50' : 'bg-emerald-50 border-emerald-300')}`}>
-              <div className="text-[11px] font-black">✓ {ENG_NAME[res.eng]} · {res.secs}{ar ? 'ث' : 's'} · {res.from} → {res.to} {ar ? 'حرف' : 'chars'}</div>
-              {res.warn && <div className="text-[11px] font-bold text-amber-500">⚠ {res.warn}</div>}
+              <div className="text-[11px] font-black">{res.warn ? '⚠️' : '✓'} {ENG_NAME[res.eng]} · {res.secs}{ar ? 'ث' : 's'} · {res.from} → {res.to} {ar ? 'حرف' : 'chars'}</div>
+              {res.warn && <div className="text-[11px] font-bold text-amber-500">{res.warn.replace(/^⚠️?\s*/, '')}</div>}
               <div className="flex items-center gap-1.5">
                 <button type="button" onClick={undo} className={`flex-1 py-1.5 rounded-lg border text-[11px] font-black ${box}`}>↩ {ar ? 'استرجاع الأصل' : 'Restore original'}</button>
                 <button type="button" onClick={close} className="flex-1 py-1.5 rounded-lg bg-emerald-600 text-white text-[11px] font-black">{ar ? 'تم' : 'Done'}</button>

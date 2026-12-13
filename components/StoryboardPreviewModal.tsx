@@ -3,6 +3,7 @@ import { createPortal } from 'react-dom';
 import { SbDraft, SbLibEntry, fetchStoryboard, guideToText, saveSbDraft, clearSbDraft, sbLibList, sbLibSave, sbLibFind, sbLibDelete, ensureMore, shotCount, SB_SEC_CHOICES, NEURONS_PER_IMAGE, CF_DAILY_NEURONS, normShotsMode } from '../services/storyboardService';
 import { VISUAL_STYLES, sbParts, sbApply, sbStrip } from '../services/visualStyles';
 import { useAwake } from '../services/keepAwake';
+import { friendlyError } from '../services/friendlyError';
 
 interface Props {
   draft: SbDraft | null;
@@ -74,10 +75,10 @@ export default function StoryboardPreviewModal({ draft, onClose, onGenerate, lan
         ? (ar ? 'انتهت المهلة (75 ث)' : 'Timed out (75s)')
         : cancelled
           ? (ar ? 'أُلغي التحليل' : 'Analysis cancelled')
-          : String(e?.message || e).slice(0, 260);
+          : friendlyError(e, ar ? 'ar' : 'en');
       setStatus(cancelled ? 'idle' : 'error');
       setMsg(m);
-      console.warn(`[sb] analysis failed after ${Date.now() - t0}ms: ${m}`);
+      console.warn(`[sb] analysis failed after ${Date.now() - t0}ms:`, e);
     } finally {
       clearTimeout(timer);
     }

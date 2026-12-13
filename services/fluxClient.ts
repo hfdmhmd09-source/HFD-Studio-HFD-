@@ -1,5 +1,7 @@
 // HFD Studio - صور المشاهد عبر الخادم (Cloudflare/Pollinations حسب اختيار المحرك) + مفتاح تشغيل صور Gemini (متوقف افتراضياً)
 import { getImgEngine, setLastImgEngine } from './imageEngine';
+import { fetchT } from './safeSignal';
+import { errText } from './friendlyError';
 
 const K = 'hfd_gemini_images';
 export const geminiImagesOn = (): boolean => { try { return localStorage.getItem(K) === '1'; } catch { return false; } };
@@ -21,13 +23,14 @@ export async function fluxViaServer(prompt: string, seed: number, isCancelled: (
     let res: Response;
     let data: any = {};
     try {
-      res = await fetch('/api/flux-image', {
+      res = await fetchT('/api/flux-image', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ prompt, seed, engine: getImgEngine() })
-      });
+      }, 120000);
       data = await res.json().catch(() => ({}));
     } catch (e: any) {
+      if (e?.message === 'timeout') throw e; // لا إعادة بعد المهلة: قد يكون الطلب استُهلك
       lastErr = String(e?.message || e);
       await wait(3000, isCancelled);
       continue;
@@ -39,7 +42,7 @@ export async function fluxViaServer(prompt: string, seed: number, isCancelled: (
       await wait(Math.min(Number(data?.retryAfterMs) || 8000, 15000), isCancelled);
       continue;
     }
-    throw new Error(String(data?.error || 'flux'));
+    throw Object.assign(new Error(errText(data?.error) || 'flux'), { status: res.status });
   }
   throw new Error('flux limit: ' + lastErr);
 }

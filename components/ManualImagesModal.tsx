@@ -25,7 +25,11 @@ export const ManualImagesModal: React.FC<ManualImagesModalProps> = ({
   isDarkMode = true
 }) => {
   const [styleModifier, setStyleModifier] = useState<string>(() => {
-    return localStorage.getItem('hfd_style_modifier') || DEFAULT_STYLE_CONSISTENCY;
+    try {
+      return localStorage.getItem('hfd_style_modifier') || DEFAULT_STYLE_CONSISTENCY;
+    } catch {
+      return DEFAULT_STYLE_CONSISTENCY;
+    }
   });
   const [promptStyle, setPromptStyle] = useState<'cinematic' | 'islamic' | 'minimalist'>('cinematic');
   const [promptsMap, setPromptsMap] = useState<Record<number, string>>({});
@@ -34,7 +38,11 @@ export const ManualImagesModal: React.FC<ManualImagesModalProps> = ({
   const [uploadingIndex, setUploadingIndex] = useState<number | null>(null);
   const [showStyleBox, setShowStyleBox] = useState<boolean>(false);
   const [bannerHidden, setBannerHidden] = useState<boolean>(() => {
-    return localStorage.getItem('hfd_hide_manual_banner') === 'true';
+    try {
+      return localStorage.getItem('hfd_hide_manual_banner') === 'true';
+    } catch {
+      return false;
+    }
   });
   const [regeneratingAll, setRegeneratingAll] = useState<boolean>(false);
   const [regeneratingIndices, setRegeneratingIndices] = useState<Record<number, boolean>>({});
@@ -157,7 +165,11 @@ export const ManualImagesModal: React.FC<ManualImagesModalProps> = ({
 
   // Persist style modifier in localStorage
   useEffect(() => {
-    localStorage.setItem('hfd_style_modifier', styleModifier);
+    try {
+      localStorage.setItem('hfd_style_modifier', styleModifier);
+    } catch {
+      // التخزين غير متاح: تبقى القيمة في الذاكرة الحالية
+    }
   }, [styleModifier]);
 
   if (!isOpen) return null;
@@ -376,7 +388,11 @@ export const ManualImagesModal: React.FC<ManualImagesModalProps> = ({
                 type="button"
                 onClick={() => {
                   setBannerHidden(true);
-                  localStorage.setItem('hfd_hide_manual_banner', 'true');
+                  try {
+                    localStorage.setItem('hfd_hide_manual_banner', 'true');
+                  } catch {
+                    // التخزين غير متاح: يبقى الشريط مخفياً في الجلسة الحالية
+                  }
                 }}
                 className="p-1 rounded-lg hover:bg-purple-200 dark:hover:bg-purple-900 text-purple-800 dark:text-purple-200 shrink-0 cursor-pointer"
                 aria-label="إخفاء التعليمات"

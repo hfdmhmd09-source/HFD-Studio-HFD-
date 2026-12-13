@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
+import { fetchT } from '../services/safeSignal';
 import { Play, Square, BookOpen, X } from 'lucide-react';
 import type { VoiceEngineMode } from './VoiceEnginePlus';
 import { readTtsServer, SERVER_SHORT } from './TtsServerSheet';
@@ -139,7 +140,7 @@ export const VoiceExtras = ({ engine, pick, setPick, ar, isDarkMode, server = 'a
 
   const load = () => {
     setErr(false);
-    fetch('/api/tts-edge-catalog?server=' + (server === 'auto' ? '' : server))
+    fetchT('/api/tts-edge-catalog?server=' + (server === 'auto' ? '' : server), {}, 20000)
       .then((r) => r.json())
       .then((j) => { if (Array.isArray(j) && j.length) setCat(j); else setErr(true); })
       .catch(() => setErr(true));

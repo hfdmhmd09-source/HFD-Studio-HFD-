@@ -1,5 +1,6 @@
 import { createProxyAI } from './geminiProxy';
 import { generateWithFallback } from './models';
+import { timeoutSignal } from './safeSignal';
 
 export type ProofResult = { text: string; changed: number; total: number; skipped: number };
 
@@ -79,6 +80,7 @@ export async function proofreadText(
   let changed = 0;
   let skipped = 0;
   let consecutiveFails = 0;
+  let lastErr: any = null;
   let out = '';
 
   for (let i = 0; i < chunks.length; i++) {
@@ -87,7 +89,7 @@ export async function proofreadText(
     let result = c.t;
     if (c.t.trim()) {
       try {
-        const resp = await generateWithFallback(ai, { contents: [{ parts: [{ text: PROMPT(c.t) }] }] });
+        const resp = await generateWithFallback(ai, { contents: [{ parts: [{ text: PROMPT(c.t) }] }], config: { abortSignal: timeoutSignal(60000) } });
         const fixed = stripWrappers(resp?.text || '');
         const ratio = fixed.length / Math.max(1, c.t.length);
         if (fixed && ratio >= 0.8 && ratio <= 1.25) {
@@ -99,6 +101,7 @@ export async function proofreadText(
         consecutiveFails = 0;
       } catch (e) {
         skipped++;
+        lastErr = e;
         consecutiveFails++;
         if (consecutiveFails >= 3) throw e;
       }
@@ -106,6 +109,8 @@ export async function proofreadText(
     out += result + c.sep;
     onProgress && onProgress(i + 1, total);
   }
+  // فشل الطلب ولم يُصحَّح شيء: خطأ، لا «النص سليم»
+  if (!changed && lastErr && !shouldCancel?.()) throw lastErr;
   return { text: out, changed, total, skipped };
 }
 

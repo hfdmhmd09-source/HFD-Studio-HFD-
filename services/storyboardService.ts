@@ -1,5 +1,7 @@
 // HFD Studio - خدمة الستوري بورد الاحترافي (مستقلة عن بقية مسارات التوليد)
 import { sbStrip } from './visualStyles';
+import { errText } from './friendlyError';
+import { fetchT } from './safeSignal';
 export interface SbGuide { topic: string; tone: string; palette: string; lighting: string; style: string; cast?: string; }
 export interface SbScene { shot: string; subject: string; metaphor: string; keywords: string[]; prompt: string; prompts?: string[]; alt: string[]; }
 export interface SbItem {
@@ -38,18 +40,18 @@ export async function fetchStoryboard(
   let guide: SbGuide | undefined;
   const scenes: SbScene[] = [];
   for (let i = 0; i < texts.length; i += CHUNK) {
-    const res = await fetch('/api/storyboard-director', {
+    const res = await fetchT('/api/storyboard-director', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ scenes: texts.slice(i, i + CHUNK), islamic, guide, shots: opts?.shots?.slice(i, i + CHUNK), story: opts?.story, people: opts?.people, server: opts?.server }),
       signal
-    });
+    }, 120000);
     const ct = String(res.headers.get('content-type') || '').split(';')[0];
     const raw = await res.text();
     let data: any = {};
     try { data = JSON.parse(raw); } catch { /* ليس JSON */ }
     if (!res.ok || !Array.isArray(data?.scenes)) {
-      if (data?.error) throw new Error(String(data.error));
+      if (data?.error) throw Object.assign(new Error(errText(data.error)), { status: res.status });
       // رد غير متوقع: نُظهر الحالة ونوع المحتوى وبداية الرد، ونفحص مسار ping لمعرفة هل الخادم يحمل الكود الجديد
       let ping = '';
       try {

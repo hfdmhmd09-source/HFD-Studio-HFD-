@@ -152,6 +152,7 @@ export async function askJsonFreeFirst(prompt: string, validate: (o: any) => boo
   if (models.length === 0) {
     return { data: null, source: 'none', reason: `${reason} — ${quotaMessage(key, TEXT_MODEL_CHAIN[0])}` };
   }
+  let busySeen = false; // بعد أول ازدحام لا إعادة محاولة لباقي النماذج (الازدحام عام)
   for (const model of models) {
     const t0 = Date.now();
     try {
@@ -161,7 +162,8 @@ export async function askJsonFreeFirst(prompt: string, validate: (o: any) => boo
       );
       // الخطأ 503 (ضغط مؤقت): محاولة ثانية بعد ثانيتين قبل الانتقال للنموذج التالي
       const r: any = await run().catch(async (e: any) => {
-        if (!isBusy(String(e?.message || e))) throw e;
+        if (!isBusy(String(e?.message || e)) || busySeen) throw e;
+        busySeen = true;
         await sleep(2000);
         return run();
       });

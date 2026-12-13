@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { onTextReset } from '../services/textReset';
+import { fetchT } from '../services/safeSignal';
 import { FieldBox } from './FieldBox';
 import { loadTags, saveTags, composeTags, TagPref } from '../services/fixedTags';
 
@@ -26,7 +27,7 @@ export const SocialMetaBox = ({ text, ar, isDarkMode, onToast }: Props) => {
     if (cache.current[key]) { const c = cache.current[key]; setMeta({ ...c, tags: composeTags(c.ai, tp) }); setErr(''); return; }
     setBusy(true); setErr('');
     try {
-      const r = await fetch('/api/social-meta', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text: clean, lang: lg }) });
+      const r = await fetchT('/api/social-meta', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text: clean, lang: lg }) }, 60000);
       const ct = r.headers.get('content-type') || '';
       const d = ct.includes('json') ? await r.json().catch(() => null) : null;
       if (!d || !d.success) { setErr(String(d?.error || `HTTP ${r.status}`).slice(0, 120)); }

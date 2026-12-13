@@ -3,6 +3,7 @@ import { NEURONS_PER_IMAGE, CF_DAILY_NEURONS } from '../services/storyboardServi
 import { acquireAwake, getAwakeInfo } from '../services/keepAwake';
 import { saveLastVideo, loadLastVideo, clearLastVideo } from '../services/lastVideo';
 import { onTextReset } from '../services/textReset';
+import { fetchT } from '../services/safeSignal';
 import { loadTags, composeTags } from '../services/fixedTags';
 
 /* إنتاج وإرسال: صور ناقصة ← صوت ← فيديو 9:16 ← (عنوان/وصف اختياري) ثم مشاركة الهاتف بضغطة منك.
@@ -76,7 +77,7 @@ export const ProduceBar = (p: Props) => {
   const set = (k: Key, v: St) => { if (aliveRef.current) setSt((s: Record<Key, St>) => ({ ...s, [k]: v })); };
 
   const doMeta = async (): Promise<string> => {
-    const r = await fetch('/api/social-meta', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text: clean.slice(0, 2800), lang: lg }) });
+    const r = await fetchT('/api/social-meta', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text: clean.slice(0, 2800), lang: lg }) }, 60000);
     const ct = r.headers.get('content-type') || '';
     const d = ct.includes('json') ? await r.json().catch(() => null) : null;
     if (!d || !d.success) throw new Error(String(d?.error || `HTTP ${r.status}`).slice(0, 100));

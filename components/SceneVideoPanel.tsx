@@ -8,7 +8,7 @@ interface Props {
   isDarkMode: boolean;
   scene: SceneItem;
   busy: boolean;
-  onPhone: (file: File) => void;
+  onPhone: (file: File) => void | Promise<void>;
   onStock: (query: string) => void;
   onStart: (sec: number) => void;
   onRemove: () => void;
@@ -49,7 +49,7 @@ export const SceneVideoPanel = ({ lang, isDarkMode, scene, busy, onPhone, onStoc
     <Fold icon="🎬" isDarkMode={isDarkMode} title={ar ? 'فيديو المشهد' : 'Scene video'} summary={summary}>
       <div className="space-y-2 text-xs">
         <input ref={fileRef} type="file" accept="video/*" className="hidden" style={{ display: 'none' }}
-          onChange={(e) => { const f = e.target.files?.[0]; if (f) onPhone(f); if (fileRef.current) fileRef.current.value = ''; }} />
+          onChange={(e) => { const f = e.target.files?.[0]; const clear = () => { if (fileRef.current) fileRef.current.value = ''; }; if (f) Promise.resolve(onPhone(f)).finally(clear); else clear(); }} />
         <div className={`rounded-xl border p-2 space-y-2 ${box}`}>
           <div className="font-extrabold">{ar ? `مدة هذا المشهد: ${dur} ${s1}` : `This scene: ${dur}s`}</div>
           <div className="flex items-center gap-1.5 flex-wrap">

@@ -78,14 +78,14 @@ const CUES: [RegExp, number][] = [
   [/(?:^|\s)(?:لماذا|كيف|ماذا|هل|سر|أسرار|حقيقة|أخطر|أهم|أعظم|لا تفعل|احذر|انتبه|قصة|pourquoi|comment|secret|vérité|why|how|never|truth)(?:\s|$)/i, 2],
   [/[!]/, 1],
 ];
-export const localQuotes = (text: string, n = 3, maxWords = 14): string[] => {
-  const sents = (text || '').replace(/\[[^\]]*\]/g, ' ').split(/(?<=[.!؟?])\s+|\n+/).map((s) => s.replace(/\s+/g, ' ').trim()).filter((s) => s.split(' ').length >= 3);
+export const localQuotes = (text: string, n = 3, maxWords = 14, skipFirst = false): string[] => {
+  const sents = (text || '').replace(/\[[^\]]*\]/g, ' ').replace(/([.!؟?])\s+/g, '$1\n').split(/\n+/).map((s) => s.replace(/\s+/g, ' ').trim()).filter((s) => s.split(' ').length >= 3);
   const scored = sents.map((s, i) => {
     const wc = s.split(' ').length;
     let sc = 1.5 / (1 + i * 0.3) + (wc >= 5 && wc <= maxWords ? 1 : 0);
     for (const [re, w] of CUES) if (re.test(s)) sc += w;
     return { s, sc };
-  }).sort((a, b) => b.sc - a.sc);
+  }).filter((_, i) => !(skipFirst && i === 0 && sents.length > 1)).sort((a, b) => b.sc - a.sc); // skipFirst: صوت الهوك قبل الصوت الرئيسي فلا نكرر أول جملة
   const out: string[] = [];
   for (const { s } of scored) {
     let w = s.split(' ');

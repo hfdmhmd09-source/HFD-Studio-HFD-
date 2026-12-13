@@ -20,7 +20,8 @@ export const setUserKey = (id: string, v: string) => {
   // نسخة في كوكي للخادم (احتياط): تُرسل تلقائياً مع طلبات نفس الموقع
   try {
     const sec = typeof location !== 'undefined' && location.protocol === 'https:' ? '; SameSite=None; Secure' : '; SameSite=Lax';
-    document.cookie = `hfd_k_${id}=${v ? encodeURIComponent(v.trim()) : ''}; path=/; max-age=${v ? 7776000 : 0}${sec}`;
+    document.cookie = `hfd_k_${id}=${v ? encodeURIComponent(v.trim()) : ''}; path=/api; max-age=${v ? 7776000 : 0}${sec}`;
+    document.cookie = `hfd_k_${id}=; path=/; max-age=0${sec}`; // مسح النسخة القديمة (path=/) بالاسم والخصائص نفسها
   } catch {}
 };
 /** يعيد كتابة الكوكي من المحفوظ عند بدء التطبيق */

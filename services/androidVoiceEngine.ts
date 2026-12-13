@@ -8,6 +8,8 @@ import { sfxContextEngine } from "./sfxContextEngine";
 import { makeUrl } from "./blobUrls";
 import { getDialectInstruction, DIALOGUE_WORDS_PER_SEC } from './dialogueLangs';
 import { generateWithFallback } from './models';
+import { fetchT, timeoutSignal, anySignal } from './safeSignal';
+import { errText } from './friendlyError';
 import { stretch } from './dubAssemble';
 import { estimateSubs, framesFromBuffer, registerDryFrames, splitSentences, speechMapper, speechSegments } from './subtitleSync';
 import { peakLimit } from './peakLimiter';
@@ -59,6 +61,7 @@ export interface VoiceEngineParams {
   text: string;
   dialect: 'ar_standard' | 'ar_morocco' | 'ar_egypt' | 'ar_saudi' | 'fr' | 'en' | 'nl_be' | 'ai_auto';
   persona?: VoicePersona;
+  voicePref?: { m?: string; f?: string }; // صوت القالب النشط للرجل/المرأة (اختياري)
   clonedVoice?: ClonedVoiceProfile;
   speed: number; // 0.5 to 2.0 (default 1.0)
   enthusiasm: number; // 0 to 100 (default 50)
@@ -1215,7 +1218,8 @@ ${text}
             voiceConfig: {
               prebuiltVoiceConfig: { voiceName: chosenVoice }
             }
-          }
+          },
+          abortSignal: eng === 'auto' ? anySignal(opts?.signal, timeoutSignal(75000)) : opts?.signal // تلقائي: بعد 75ث ننتقل لـEdge بدل انتظار 180ث
         }
       });
 
@@ -1258,14 +1262,15 @@ ${text}
   }
 
   /** وضع الصوتين: متكلمان في نص واحد وطلب واحد (generateContent متعدد المتكلمين) */
-  private async duoSegment(text: string, labels: string[], voices: string[]): Promise<AudioBuffer> {
+  private async duoSegment(text: string, labels: string[], voices: string[], signal?: AbortSignal): Promise<AudioBuffer> {
     const ai = this.getAIClient();
     const response = await ai.models.generateContent({
       model: 'gemini-3.8-flash-lite-tts',
       contents: [{ parts: [{ text }] }],
       config: {
         responseModalities: [Modality.AUDIO],
-        speechConfig: { multiSpeakerVoiceConfig: { speakerVoiceConfigs: labels.map((l, i) => ({ speaker: l, voiceConfig: { prebuiltVoiceConfig: { voiceName: voices[i] } } })) } }
+        speechConfig: { multiSpeakerVoiceConfig: { speakerVoiceConfigs: labels.map((l, i) => ({ speaker: l, voiceConfig: { prebuiltVoiceConfig: { voiceName: voices[i] } } })) } },
+        abortSignal: signal
       }
     });
     const b64 = response.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
@@ -1299,17 +1304,17 @@ ${text}
     const bufs: AudioBuffer[] = [];
     for (const p of parts) {
       if (opts?.signal?.aborted) throw new DOMException('Aborted', 'AbortError');
-      const r = await fetch('/api/tts-edge', {
+      const r = await fetchT('/api/tts-edge', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ text: p, target: opts?.target || 'ar_standard', gender: opts?.gender, voice: opts?.voice, provider: opts?.provider }),
         signal: opts?.signal
-      });
+      }, 90000);
       const type = r.headers.get('content-type') || '';
       if (!r.ok || !type.includes('audio')) {
         let msg = '';
-        try { msg = type.includes('json') ? String((await r.json())?.error || '') : ''; } catch { /* ignore */ }
-        throw new Error(msg || `Edge TTS غير متاح (${r.status})`);
+        try { msg = type.includes('json') ? errText((await r.json())?.error) : ''; } catch { /* ignore */ }
+        throw Object.assign(new Error(msg || (r.ok ? 'Invalid JSON reply' : `Edge TTS غير متاح (${r.status})`)), { status: r.status });
       }
       try { const eg = r.headers.get('x-tts-engine') || 'edge'; localStorage.setItem('hfd_tts_free_last', eg); window.dispatchEvent(new CustomEvent('hfd-tts-engine', { detail: eg })); } catch { /* ignore */ }
       const ab = await r.arrayBuffer();
@@ -1345,35 +1350,16 @@ ${text}
 
     // Voice Persona & Cloned Voice Selection Logic
     const persona = params.persona || 'auto';
-    let chosenVoice: string = 'Charon';
-
-    if (params.clonedVoice && params.clonedVoice.recommendedBaseVoice) {
-      // Cloned voice profile base selection
-      chosenVoice = params.clonedVoice.recommendedBaseVoice;
-    } else if (persona === 'man') {
-      // Forced Male Persona: Fenrir (deep/resonant) or Charon (warm/natural)
-      chosenVoice = voiceDepth > 45 ? 'Fenrir' : 'Charon';
-    } else if (persona === 'woman') {
-      // Forced Female Persona: Kore (warm/clear) or Aoede (melodic/expressive)
-      chosenVoice = enthusiasm > 65 ? 'Aoede' : 'Kore';
-    } else if (persona === 'child') {
-      // Forced Child Persona: Puck (youthful/cheerful)
-      chosenVoice = 'Puck';
-    } else if (persona === 'cartoon') {
-      // Forced Cartoon Persona: Puck (animated/punchy)
-      chosenVoice = 'Puck';
-    } else {
-      // Auto (Context-Aware text analysis)
-      if (isFrench) {
-        chosenVoice = 'Kore';
-      } else if (voiceDepth > 60) {
-        chosenVoice = 'Fenrir';
-      } else if (enthusiasm > 70) {
-        chosenVoice = 'Puck';
-      } else {
-        chosenVoice = 'Charon';
-      }
-    }
+    // هوية الصوت تتحدد من: بصمة الاستنساخ (إن كان لها صوت أساسي) ثم الشخصية ثم اللغة فقط.
+    // الحماس والعمق لا يغيّران الصوت المختار؛ تأثيرهما محصور في معالجة EQ لاحقاً.
+    const PERSONA_VOICE = new Map<string, string>([['man', 'Fenrir'], ['woman', 'Kore'], ['child', 'Puck'], ['cartoon', 'Puck']]);
+    // صوت القالب النشط (اختياري): للرجل/المرأة حسب الشخصية، وللآلي حسب اللغة؛ لا أثر للطفل/الكرتون؛ يُتجاهل أي اسم غير مدعوم
+    const vp = params.voicePref;
+    const tplVoice = !vp ? undefined : persona === 'man' ? vp.m : persona === 'woman' ? vp.f : persona === 'auto' ? (isFrench ? vp.f : vp.m) : undefined;
+    const chosenVoice: string = params.clonedVoice?.recommendedBaseVoice
+      || (GEM_VOICES.some((g) => g.id === tplVoice) ? tplVoice : undefined)
+      || PERSONA_VOICE.get(persona)
+      || (isFrench ? 'Kore' : 'Charon');
 
     // STEP 2: Process all chunks sequentially
     const segmentBuffers: AudioBuffer[] = [];
@@ -1391,7 +1377,7 @@ ${text}
       let evs: { id: string; label: string }[] = [];
       if (params.engine !== 'gemini') {
         try {
-          const r = await fetch('/api/tts-edge-voices?target=' + encodeURIComponent(params.edgeTarget || activeDialect), { signal: params.signal });
+          const r = await fetchT('/api/tts-edge-voices?target=' + encodeURIComponent(params.edgeTarget || activeDialect), { signal: params.signal }, 15000);
           const j = await r.json();
           if (Array.isArray(j)) evs = j;
         } catch (e: any) { if (e?.name === 'AbortError') throw e; }
@@ -1461,7 +1447,7 @@ ${text}
           for (let i = 0; i < dch.length; i++) {
             if (params.signal?.aborted) throw new DOMException('Aborted', 'AbortError');
             onProgressStep?.(`توليد الصوتين في طلب واحد (${i + 1} من ${dch.length})...`, 2);
-            const b = await dlgRun(() => this.duoSegment(dch[i], dw.map((_, k) => 'S' + (k + 1)), dvo), i, dch.length);
+            const b = await dlgRun(() => this.duoSegment(dch[i], dw.map((_, k) => 'S' + (k + 1)), dvo, params.signal), i, dch.length);
             duoBufs.push(cleanTtsTail(b, true));
           }
           usedEngines.add('gemini');

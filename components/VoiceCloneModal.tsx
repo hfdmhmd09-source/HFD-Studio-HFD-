@@ -55,6 +55,14 @@ export const VoiceCloneModal: React.FC<VoiceCloneModalProps> = ({
   // Input states for new clone
   const [audioFile, setAudioFile] = useState<File | null>(null);
   const [audioBlobUrl, setAudioBlobUrl] = useState<string | null>(null);
+  // تحرير رابط الصوت المستخرج السابق عند استبداله أو عند إزالة المكوّن
+  useEffect(() => {
+    return () => {
+      if (audioBlobUrl) {
+        try { URL.revokeObjectURL(audioBlobUrl); } catch {}
+      }
+    };
+  }, [audioBlobUrl]);
   const [currentAudioBlob, setCurrentAudioBlob] = useState<Blob | null>(null);
   const [audioDuration, setAudioDuration] = useState<number>(0);
   const [isPlaying, setIsPlaying] = useState<boolean>(false);
@@ -71,6 +79,7 @@ export const VoiceCloneModal: React.FC<VoiceCloneModalProps> = ({
 
   // Library states
   const [savedVoices, setSavedVoices] = useState<HydratedVoiceRecord[]>([]);
+  const savedVoiceUrlsRef = useRef<string[]>([]);
   const [isLoadingLibrary, setIsLoadingLibrary] = useState<boolean>(false);
   const [playingLibraryId, setPlayingLibraryId] = useState<string | null>(null);
 
@@ -100,6 +109,9 @@ export const VoiceCloneModal: React.FC<VoiceCloneModalProps> = ({
     setIsLoadingLibrary(true);
     try {
       const list = await voiceLibraryDb.getAllVoices();
+      // تحرير روابط القائمة السابقة قبل استبدالها حتى لا تتراكم
+      savedVoiceUrlsRef.current.forEach((u: string) => { try { URL.revokeObjectURL(u); } catch {} });
+      savedVoiceUrlsRef.current = list.map((v) => v.audioBlobUrl).filter(Boolean);
       setSavedVoices(list);
     } catch (err) {
       console.warn('Could not load voices from IndexedDB:', err);

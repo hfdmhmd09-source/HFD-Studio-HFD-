@@ -3,6 +3,8 @@ import express, { Request, Response } from 'express';
 import http from 'http';
 import { createServer as createViteServer } from 'vite';
 import path from 'path';
+import fs from 'fs';
+import os from 'os';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI } from '@google/genai';
 import { processUrlTranscription } from './server/transcriptionEngine';
@@ -118,6 +120,8 @@ async function startServer() {
   app.use('/api/storyboard-decompose', rateLimit(30, 60000));
   app.use('/api/storyboard-reanalyze', rateLimit(30, 60000));
   app.use('/api/convert-to-mp4', rateLimit(10, 60000));
+  app.use('/api/video-part', rateLimit(300, 60000));
+  app.use('/api/video-out', rateLimit(300, 60000));
   app.use('/api/convert-to-audio', rateLimit(20, 60000));
   app.use(['/api/convert-to-mp4', '/api/convert-to-audio'], limitConcurrent('convert', 2));
 
@@ -452,9 +456,84 @@ async function startServer() {
     }
   });
 
+  // رفع تسجيل الفيديو على أجزاء: وسيط AI Studio (nginx) يرفض أي طلب أكبر من 32MB بـ413، فتُرفع الأجزاء (≤8MB) ثم يُطلب التحويل بمعرّف الرفع
+  const UP_ROOT = path.join(os.tmpdir(), 'hfd_up');
+  const UP_ID = /^[a-z0-9]{8,40}$/;
+  const OUT_CH = 8 * 1024 * 1024;
+  const upSweep = () => {
+    try {
+      for (const d of fs.readdirSync(UP_ROOT)) {
+        const p = path.join(UP_ROOT, d);
+        if (Date.now() - fs.statSync(p).mtimeMs > 30 * 60000) fs.rmSync(p, { recursive: true, force: true });
+      }
+    } catch {}
+  };
+  app.post('/api/video-part', async (req: Request, res: Response) => {
+    try {
+      const id = String(req.query.id || '');
+      const i = Number(req.query.i);
+      const buf = Buffer.isBuffer(req.body) ? req.body : null;
+      if (!UP_ID.test(id) || !Number.isInteger(i) || i < 0 || i > 39 || !buf || buf.length === 0) return res.status(200).json({ ok: false, error: 'جزء غير صالح' });
+      upSweep();
+      await fs.promises.mkdir(path.join(UP_ROOT, id), { recursive: true });
+      await fs.promises.writeFile(path.join(UP_ROOT, id, `p${i}`), buf);
+      return res.status(200).json({ ok: true });
+    } catch (e: any) {
+      return res.status(200).json({ ok: false, error: String(e?.message || e).slice(0, 200) });
+    }
+  });
+
+  // تنزيل الفيديو الناتج على أجزاء ≤8MB: وسيط AI Studio يرفض ردّاً أكبر من 32MB (فيرجع 500)
+  app.get('/api/video-out', async (req: Request, res: Response) => {
+    try {
+      const id = String(req.query.id || '');
+      const i = Number(req.query.i);
+      if (!UP_ID.test(id) || !Number.isInteger(i) || i < 0) return res.status(200).json({ ok: false, error: 'طلب غير صالح' });
+      const fh = await fs.promises.open(path.join(UP_ROOT, id, 'out.mp4'), 'r').catch(() => null);
+      if (!fh) return res.status(200).json({ ok: false, error: 'الملف الناتج غير موجود (انتهت صلاحيته؟)' });
+      try {
+        const size = (await fh.stat()).size;
+        const start = i * OUT_CH;
+        if (start >= size) return res.status(200).json({ ok: false, error: 'جزء خارج النطاق' });
+        const len = Math.min(OUT_CH, size - start);
+        const b = Buffer.alloc(len);
+        await fh.read(b, 0, len, start);
+        res.setHeader('Content-Type', 'application/octet-stream');
+        res.setHeader('Content-Length', String(len));
+        return res.end(b);
+      } finally { await fh.close(); }
+    } catch (e: any) {
+      return res.status(200).json({ ok: false, error: String(e?.message || e).slice(0, 200) });
+    }
+  });
+
   // True MP4 H.264/AAC Transcoding Endpoint
   app.post('/api/convert-to-mp4', async (req: Request, res: Response) => {
     try {
+      // تحويل من أجزاء مرفوعة سابقاً (?id=…&n=…): تُجمَّع الأجزاء ثم تُحوَّل كما لو وصلت في طلب واحد
+      if (req.query.id) {
+        const upId = String(req.query.id);
+        const n = Number(req.query.n);
+        if (!UP_ID.test(upId) || !Number.isInteger(n) || n < 1 || n > 40) throw new Error('معرّف الرفع غير صالح');
+        const parts: Buffer[] = [];
+        let total = 0;
+        for (let k = 0; k < n; k++) {
+          const b = await fs.promises.readFile(path.join(UP_ROOT, upId, `p${k}`)).catch(() => null);
+          if (!b) throw new Error(`الجزء ${k + 1} من ${n} مفقود على الخادم`);
+          total += b.length;
+          if (total > 200 * 1048576) throw new Error('حجم التسجيل كبير جداً');
+          parts.push(b);
+        }
+        fs.promises.rm(path.join(UP_ROOT, upId), { recursive: true, force: true }).catch(() => {});
+        const joined = Buffer.concat(parts);
+        console.log(`[Video Transcoding] Converting ${n} uploaded parts (${(joined.length / 1024 / 1024).toFixed(2)} MB) to True MP4 H.264/AAC...`);
+        const outJoined = await videoConversionEngine.convertToTrueMp4(joined);
+        console.log(`[Video Transcoding] Success! Output MP4 size: ${(outJoined.length / 1024 / 1024).toFixed(2)} MB`);
+        // الناتج يُحفظ مؤقتاً ويُنزَّل على أجزاء (/api/video-out) لأن ردّاً أكبر من 32MB يرفضه الوسيط
+        await fs.promises.mkdir(path.join(UP_ROOT, upId), { recursive: true });
+        await fs.promises.writeFile(path.join(UP_ROOT, upId, 'out.mp4'), outJoined);
+        return res.status(200).json({ ok: true, size: outJoined.length, parts: Math.ceil(outJoined.length / OUT_CH) });
+      }
       const buffer = req.body instanceof Buffer 
         ? req.body 
         : Buffer.isBuffer(req.body) 
@@ -478,9 +557,10 @@ async function startServer() {
       return res.end(mp4Buffer);
     } catch (err: any) {
       console.warn('[Video Transcoding Notice]:', err?.message || err);
-      return res.status(500).json({
+      // الخطأ يُعاد 200 + {error} (وسيط AI Studio يحوّل 5xx إلى HTML فيضيع السبب)
+      return res.status(200).json({
         success: false,
-        error: 'تعذر تحويل الفيديو إلى صيغة MP4'
+        error: 'تعذر تحويل الفيديو إلى MP4: ' + String(err?.message || err).slice(0, 300)
       });
     }
   });

@@ -16,12 +16,25 @@ const RULES: { re: RegExp; t: L }[] = [
 ];
 const FALLBACK: L = { ar: 'تعذّر إكمال العملية. أعد المحاولة، وإن تكرر جرّب خادماً آخر.', fr: 'Opération impossible. Réessayez, ou changez de serveur.', en: 'Could not complete. Try again, or use another server.' };
 
+/** نص الخطأ من أي شكل (نص، Error، {error:{message}}) فلا يظهر [object Object] */
+export function errText(v: any): string {
+  if (v == null) return '';
+  if (typeof v !== 'object') return String(v);
+  const m = v.message ?? v.error ?? v.reason;
+  if (m != null && m !== v) return errText(m);
+  try { const s = JSON.stringify(v); return s === '{}' ? '' : s; } catch { return ''; }
+}
+
 /** رسالة بسيطة للمستخدم؛ الرسائل العربية الجاهزة التي لا تحمل رمز خطأ تقني تمرّ كما هي. */
 export function friendlyError(raw: unknown, lang: string): string {
-  const msg = String((raw as any)?.message ?? raw ?? '');
+  const msg = errText(raw);
+  const pair = /^Gemini: ([\s\S]*?) \| Edge: ([\s\S]*)$/.exec(msg);
+  if (pair) return `Gemini: ${friendlyError(pair[1], lang)} — Edge: ${friendlyError(pair[2], lang)}`;
   const k: keyof L = lang === 'ar' ? 'ar' : lang === 'fr' ? 'fr' : 'en';
-  const hit = RULES.find((r) => r.re.test(msg));
+  const arabic = /[\u0600-\u06FF]/.test(msg);
+  const status = Number((raw as any)?.status) || 0;
+  const hit = RULES.find((r) => r.re.test(msg)) || (!arabic && status >= 400 ? RULES.find((r) => r.re.test(String(status))) : undefined);
   if (hit) return hit.t[k];
-  if (/[\u0600-\u06FF]/.test(msg)) return msg;
+  if (arabic) return msg;
   return FALLBACK[k];
 }

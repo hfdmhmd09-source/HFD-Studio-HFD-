@@ -26,6 +26,7 @@ import { drawWatermark } from './watermark';
 import { findAspect } from './aspects';
 import { computeLoudGain } from './loudness';
 import { stripCues } from './cueStrip';
+import { friendlyError } from './friendlyError';
 
 export interface VideoExportOptions {
   audioUrl: string;
@@ -281,39 +282,100 @@ export class VideoExportService {
           const recordedBlob = new Blob(chunks, { type: chosenMime });
           onProgress?.(95);
 
-          const isAlreadyMp4 = chosenMime.startsWith('video/mp4');
-
+          let convErr = '';
           try {
             // Send to our backend FFmpeg transcoder for true ISO Base Media H.264 / AAC with +faststart moov atom
-            const transcodeRes = await fetch('/api/convert-to-mp4', {
+            // وسيط AI Studio يرفض الطلب الأكبر من 32MB بـ413: ما فوق 24MB يُرفع على أجزاء 8MB ثم يُطلب التحويل بمعرّف الرفع
+            let convUrl = '/api/convert-to-mp4';
+            let convId = '';
+            let convBody: Blob | undefined = recordedBlob;
+            if (recordedBlob.size > 24 * 1024 * 1024) {
+              const CH = 8 * 1024 * 1024;
+              const upId = Math.random().toString(36).slice(2, 12) + Date.now().toString(36);
+              const nParts = Math.ceil(recordedBlob.size / CH);
+              for (let k = 0; k < nParts; k++) {
+                let ok = false;
+                let why = '';
+                for (let tr = 0; tr < 3 && !ok; tr++) {
+                  try {
+                    const pr = await fetch(`/api/video-part?id=${upId}&i=${k}`, { method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: recordedBlob.slice(k * CH, (k + 1) * CH) });
+                    const pj = await pr.json().catch(() => null);
+                    ok = !!(pr.ok && pj && pj.ok);
+                    why = ok ? '' : String((pj && pj.error) || ('HTTP ' + pr.status));
+                  } catch (pe: any) { why = String(pe?.message || pe); }
+                }
+                if (!ok) throw new Error(`رفع الجزء ${k + 1} من ${nParts} فشل: ${why}`);
+                onProgress?.(95 + Math.floor(((k + 1) / nParts) * 3));
+              }
+              convUrl = `/api/convert-to-mp4?id=${upId}&n=${nParts}`;
+              convId = upId;
+              convBody = undefined;
+            }
+            const transcodeRes = await fetch(convUrl, {
               method: 'POST',
               headers: {
                 'Content-Type': 'application/octet-stream'
               },
-              body: recordedBlob
+              body: convBody
             });
 
             if (transcodeRes.ok) {
               const mp4Blob = await transcodeRes.blob();
-              if (mp4Blob && mp4Blob.size > 2000) {
+              // الوسيط قد يحوّل خطأ الخادم إلى صفحة HTML بحالة 200: لا يُقبل إلا ملف MP4 حقيقي (ftyp)
+              const head = new Uint8Array(await mp4Blob.slice(0, 12).arrayBuffer());
+              const isMp4 = head.length >= 8 && String.fromCharCode(head[4], head[5], head[6], head[7]) === 'ftyp';
+              if (!isMp4) {
+                const txt = await mp4Blob.slice(0, 1500).text().catch(() => '');
+                let pj: any = null;
+                try { pj = JSON.parse(txt); } catch { convErr = 'رد غير صالح من الخادم'; }
+                if (pj && pj.ok && pj.parts > 0 && convId) {
+                  // الناتج يُنزَّل على أجزاء 8MB (وسيط AI Studio لا يمرّر ردّاً أكبر من 32MB)
+                  const outParts: Blob[] = [];
+                  for (let k = 0; k < pj.parts; k++) {
+                    let pb: Blob | null = null;
+                    for (let tr = 0; tr < 3 && !pb; tr++) {
+                      try {
+                        const dr = await fetch(`/api/video-out?id=${convId}&i=${k}`);
+                        const db = dr.ok ? await dr.blob() : null;
+                        if (db && db.size > 0 && !(dr.headers.get('content-type') || '').includes('json')) pb = db;
+                        else convErr = `تنزيل الجزء ${k + 1} من ${pj.parts} فشل`;
+                      } catch (de: any) { convErr = String(de?.message || de).slice(0, 200); }
+                    }
+                    if (!pb) break;
+                    outParts.push(pb);
+                    onProgress?.(98 + Math.floor(((k + 1) / pj.parts) * 2));
+                  }
+                  if (outParts.length === pj.parts) {
+                    const full = new Blob(outParts, { type: 'video/mp4' });
+                    const fh4 = new Uint8Array(await full.slice(0, 12).arrayBuffer());
+                    if (full.size === pj.size && String.fromCharCode(fh4[4], fh4[5], fh4[6], fh4[7]) === 'ftyp') {
+                      onProgress?.(100);
+                      return resolve(full);
+                    }
+                    convErr = 'الملف المنزَّل غير مكتمل';
+                  }
+                } else if (pj) {
+                  convErr = String(pj.error || '').slice(0, 300);
+                }
+              }
+              if (isMp4 && mp4Blob.size <= 2000) convErr = 'ملف الفيديو الناتج فارغ أو ناقص';
+              if (mp4Blob && mp4Blob.size > 2000 && isMp4) {
                 onProgress?.(100);
                 return resolve(new Blob([mp4Blob], { type: 'video/mp4' }));
               }
             } else {
               const errJson = await transcodeRes.json().catch(() => null);
               console.warn('[VideoExportService] Server MP4 transcoder non-200:', errJson);
+              convErr = String((errJson && errJson.error) || ('HTTP ' + transcodeRes.status));
             }
           } catch (transcodeErr) {
             console.warn('[VideoExportService] Server MP4 transcoder notice:', transcodeErr);
+            convErr = String((transcodeErr as any)?.message || transcodeErr).slice(0, 300);
           }
 
-          if (isAlreadyMp4) {
-            onProgress?.(100);
-            return resolve(new Blob([recordedBlob], { type: 'video/mp4' }));
-          }
-
-          // Strict ban: Never pass raw webm files when MP4 was requested
-          reject(new Error('تعذر معالجة وتحويل الفيديو إلى صيغة MP4 الحقيقية (H.264/AAC). يرجى إعادة المحاولة.'));
+          // لا يُسلَّم ملف المتصفح الخام أبداً (مجزّأ وبإطارات متفرقة فيقصّه إنستغرام)؛ نفشل بوضوح
+          if (/failed to fetch|networkerror|load failed/i.test(convErr)) convErr = friendlyError(convErr, 'ar');
+          reject(new Error('تعذر تحويل الفيديو إلى MP4 قياسي (H.264/AAC) على الخادم، ولم يُسلَّم الملف الخام لأنه قد يُرفض أو يُقصّ في إنستغرام. أعد المحاولة.' + (convErr ? ' — السبب: ' + convErr : '')));
         };
 
         mediaRecorder.onerror = (err) => {
@@ -379,6 +441,11 @@ export class VideoExportService {
         if (hookTitle && hookText && loadHook().place === 'pre' && loadHook().voice) {
           try {
             const hv = await getHookVoice(hookTitle, loadHook().eng);
+            try { // الهوك هو أول جملة في النص: سيُسمع مرتين (قبل الصوت الرئيسي وفي أوله)
+              const nz = (s: string) => s.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '');
+              const f0 = nz(stripCues(text).trim().split(/[.!؟?]\s/)[0] || ''), h0 = nz(hookTitle);
+              if (h0.length >= 8 && f0.startsWith(h0)) onNotice?.('⚠️ جملة الهوك هي أول جملة في النص فستُسمع مرتين. اختر جملة أخرى للهوك أو عطّل صوت الهوك.');
+            } catch { /* ignore */ }
             const ha = new Audio();
             ha.crossOrigin = 'anonymous';
             ha.preload = 'auto';

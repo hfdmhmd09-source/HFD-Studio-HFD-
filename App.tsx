@@ -37,6 +37,7 @@ import { educationDetector, EducationValueType, EDUCATION_CATEGORIES } from './s
 import { sfxContextEngine, SfxMoodCategory, SfxCue } from './services/sfxContextEngine';
 import { saveAudioResult, loadAudioResult, clearAudioResult } from './services/audioResultStore';
 import { makeUrl, releaseUrls } from './services/blobUrls';
+import { putLocalVideo, deleteLocalVideo, restoreLocalVideos, lvState } from './services/localVideoStore';
 import { detectNatureSearchQuery, fetchNatureStockImage, detectMotionQuery, fetchStockVideo, restoreStockVideos } from './services/stockNatureService';
 import ImageGenSheet from './components/ImageGenSheet';
 import StoryboardPreviewModal from './components/StoryboardPreviewModal';
@@ -68,7 +69,8 @@ import { askConfirm } from './services/confirmDialog';
 import { SpeakersPanel } from './components/SpeakersPanel';
 import { SceneLayoutPanel } from './components/SceneLayoutPanel';
 import { SceneVideoPanel } from './components/SceneVideoPanel';
-import { friendlyError } from './services/friendlyError';
+import { friendlyError, errText } from './services/friendlyError';
+import { fetchT } from './services/safeSignal';
 import { AiVideoPanel } from './components/AiVideoPanel';
 import { generateAiVideo } from './services/aiVideoService';
 import { layoutScenes, makeNarration } from './services/sceneLayout';
@@ -86,7 +88,7 @@ import { buildSrt, TimedChunk, ImportData, ExportKind, loadExportOpts, makeExpor
 import { VoiceEngineRow, VoiceEngineMode, readVoiceEngine, saveVoiceEngine, importVoiceFile } from './components/VoiceEnginePlus';
 import { VoiceExtras, EdgePick, readEdgePick, saveEdgePick, speechHooks } from './components/VoiceExtras';
 import { readTtsServer, saveTtsServer } from './components/TtsServerSheet';
-import { VoiceSliderRow, PersonaLabels, VoiceQuickPresets, AdvancedFold, VoiceSampleButton, VoiceUndoBar } from './components/VoicePanelPlus';
+import { VoiceSliderRow, PersonaLabels, VoiceQuickPresets, templateVoiceFor, templateVoiceById, AdvancedFold, VoiceSampleButton, VoiceUndoBar } from './components/VoicePanelPlus';
 import { AuditionTour } from './components/AuditionTour';
 import { SocialMetaBox } from './components/SocialMetaBox';
 import { TemplatesBar } from './components/TemplatesBar';
@@ -145,21 +147,26 @@ const slimScenesForStorage = (items: any[]) =>
     ...s,
     isLoading: false,
     imageUrl: s.imageUrl && /^(data|blob):/.test(s.imageUrl) ? '' : s.imageUrl,
+    localVideoKey: s.localVideoKey && s.genSource === 'video' && !s.stockId && (s.videoUrl || !lvState.ready) ? s.localVideoKey : undefined,
   }));
+
+const lsRead = (k: string): string | null => { try { return localStorage.getItem(k); } catch { return null; } };
+const lsWrite = (k: string, v: string): boolean => { try { localStorage.setItem(k, v); return true; } catch { return false; } };
+const lsDrop = (k: string): boolean => { try { localStorage.removeItem(k); return true; } catch { return false; } };
 
 export default function App() {
   // =========================================================================
   // 1. LANGUAGE / LOCALIZATION (i18n) STATE (ar, fr, en)
   // =========================================================================
   const [lang, setLang] = useState<Language>(() => {
-    const saved = localStorage.getItem('hfd_lang') as Language;
+    const saved = lsRead('hfd_lang') as Language;
     return saved === 'fr' || saved === 'en' ? saved : 'ar';
   });
 
   const t = translations[lang] || translations.ar;
 
   useEffect(() => {
-    localStorage.setItem('hfd_lang', lang);
+    lsWrite('hfd_lang', lang);
     document.documentElement.dir = lang === 'ar' ? 'rtl' : 'ltr';
     document.documentElement.lang = lang;
   }, [lang]);
@@ -168,14 +175,14 @@ export default function App() {
   // 2. THEME & EDUCATION MODE STATE: النمط الليلي ووضع التعليم والتوجيه التربوي
   // =========================================================================
   const [isDarkMode, setIsDarkMode] = useState<boolean>(() => {
-    const saved = localStorage.getItem('hfd_theme');
+    const saved = lsRead('hfd_theme');
     return saved === 'dark';
   });
 
   const toggleTheme = () => {
     setIsDarkMode((prev) => {
       const next = !prev;
-      localStorage.setItem('hfd_theme', next ? 'dark' : 'light');
+      lsWrite('hfd_theme', next ? 'dark' : 'light');
       return next;
     });
   };
@@ -189,16 +196,16 @@ export default function App() {
   }, [isDarkMode]);
 
   const [isEducationMode, setIsEducationMode] = useState<boolean>(() => {
-    return localStorage.getItem('hfd_edu_mode') === 'true';
+    return lsRead('hfd_edu_mode') === 'true';
   });
 
   const [educationValueType, setEducationValueType] = useState<EducationValueType>(() => {
-    return (localStorage.getItem('hfd_edu_value_type') as EducationValueType) || 'all';
+    return (lsRead('hfd_edu_value_type') as EducationValueType) || 'all';
   });
 
   const handleEducationValueTypeChange = (newVal: EducationValueType) => {
     setEducationValueType(newVal);
-    localStorage.setItem('hfd_edu_value_type', newVal);
+    lsWrite('hfd_edu_value_type', newVal);
     const cat = EDUCATION_CATEGORIES.find((c) => c.id === newVal);
     if (cat) {
       showToast(
@@ -212,7 +219,7 @@ export default function App() {
   const toggleEducationMode = () => {
     setIsEducationMode((prev) => {
       const next = !prev;
-      localStorage.setItem('hfd_edu_mode', String(next));
+      lsWrite('hfd_edu_mode', String(next));
       if (next) {
         showToast(lang === 'ar' ? '🎓 تم تفعيل وضع التعليم وتخصيص التلميحات والأيقونات للمشاهد' : '🎓 Education Mode activated');
       } else {
@@ -264,6 +271,8 @@ export default function App() {
   const [sceneGenSummary, setSceneGenSummary] = useState<string>('');
   const [copiedSuccess, setCopiedSuccess] = useState<boolean>(false);
   const [showAutoSavedBadge, setShowAutoSavedBadge] = useState<boolean>(false);
+  const [autosaveFailed, setAutosaveFailed] = useState<boolean>(false);
+  const autosaveFailedRef = useRef<boolean>(false);
   const [isMagicMenuOpen, setIsMagicMenuOpen] = useState<boolean>(false);
   const [isRocketMenuOpen, setIsRocketMenuOpen] = useState<boolean>(false);
   const [showManualImagesModal, setShowManualImagesModal] = useState<boolean>(false);
@@ -614,6 +623,7 @@ export default function App() {
         if (st.speed !== undefined) setSpeed(st.speed);
         if (st.enthusiasm !== undefined) setEnthusiasm(st.enthusiasm);
         if (st.voiceDepth !== undefined) setVoiceDepth(st.voiceDepth);
+        setActiveTpl(null); // يعود الصوت لمطابقة القيم المستردّة
         if (st.bgMusicEnabled !== undefined) setBgMusicEnabled(st.bgMusicEnabled);
         if (st.bgMusic !== undefined) setBgMusic(st.bgMusic);
         if (st.enableStudioReverb !== undefined) setEnableStudioReverb(st.enableStudioReverb);
@@ -653,6 +663,7 @@ export default function App() {
   const [speed, setSpeed] = useState<number>(1.0);
   const [enthusiasm, setEnthusiasm] = useState<number>(50);
   const [voiceDepth, setVoiceDepth] = useState<number>(50);
+  const [activeTpl, setActiveTpl] = useState<string | null>(null); // القالب المطبَّق: يبقى صوته عند تحريك الشرائح
   const [bgMusicEnabled, setBgMusicEnabled] = useState<boolean>(false); // Smart Toggle
   const [bgMusic, setBgMusic] = useState<'auto' | 'none' | 'documentary' | 'promo' | 'story' | 'sacred'>('auto');
   const [enableAutoSfx, setEnableAutoSfx] = useState<boolean>(true); // Smart Auto Contextual SFX Toggle
@@ -709,7 +720,9 @@ export default function App() {
     const fetchQuota = async () => {
       try {
         const res = await fetch('/api/quota-status');
-        if (res.ok) setQuotaStatus(await res.json());
+        if (!res.ok) return;
+        const list = await res.json();
+        if (Array.isArray(list)) setQuotaStatus(list.filter(Boolean));
       } catch {}
     };
     fetchQuota();
@@ -1045,11 +1058,11 @@ export default function App() {
   const fetchFluxImage = async (prompt: string, seed: number): Promise<{ dataUrl: string; gapMs: number }> => {
     for (let attempt = 0; attempt < 14; attempt++) {
       if (fluxStopRef.current) throw new Error('stopped');
-      const res = await fetch('/api/flux-image', {
+      const res = await fetchT('/api/flux-image', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ prompt, seed, engine: getImgEngine() })
-      });
+      }, 120000);
       const data = await res.json().catch(() => ({}));
       if (res.ok && data?.dataUrl) { setLastImgEngine(String(data.engine || 'pollinations')); return { dataUrl: data.dataUrl, gapMs: Number(data.gapMs) || 46000 }; }
       if (data?.cfFailed) showToast(String(data.error));
@@ -1057,9 +1070,9 @@ export default function App() {
         await fluxWait(Math.min(Number(data?.retryAfterMs) || 8000, 15000), (lang === 'ar' ? '⏳ Flux مشغول، إعادة المحاولة' : 'Flux busy, retrying') + (data?.why ? ' [' + data.why + ']' : '') + ` ${attempt + 1}/14`);
         continue;
       }
-      throw new Error(data?.error || 'flux');
+      throw Object.assign(new Error(errText(data?.error) || 'flux'), { status: res.status });
     }
-    throw new Error('flux limit');
+    throw new Error('429 flux limit');
   };
 
   const handleFluxScenes = async (islamic: boolean = false) => {
@@ -1094,11 +1107,11 @@ export default function App() {
     // v99: وصف مختلف لكل مشهد بالمعنى (أي لغة) عبر الخادم؛ عند الفشل نبقى على الوصف المحلي
     let aiPrompts = false;
     try {
-      const pr = await fetch('/api/scene-prompts', {
+      const pr = await fetchT('/api/scene-prompts', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ scenes: list.map((x) => x.sentenceText), style: islamic ? 'islamic' : 'cinematic' })
-      });
+      }, 60000);
       const pj = pr.ok ? await pr.json() : null;
       if (Array.isArray(pj?.prompts) && pj.prompts.length === list.length) {
         list.forEach((x, i) => { x.cinematicPrompt = String(pj.prompts[i]); });
@@ -1121,6 +1134,7 @@ export default function App() {
     let gapMs = Number(info?.gapMs) || 46000;
     let lastDone = 0;
     let ok = 0;
+    let why = '';
     try {
       for (let idx = 0; idx < list.length; idx++) {
         const sc = list[idx];
@@ -1137,13 +1151,14 @@ export default function App() {
           ok++;
         } catch (e: any) {
           if (fluxStopRef.current || e?.message === 'stopped') break;
+          why = friendlyError(e, lang);
           setSceneItems((prev) => prev.map((s) => s.sceneIndex === sc.sceneIndex ? { ...s, isLoading: false, isFailed: true } : s));
         }
       }
     } finally {
       setSceneItems((prev) => prev.map((s) => (s.isLoading && !s.imageUrl ? { ...s, isLoading: false, isFailed: true } : s)));
       setFluxStatus('');
-      showToast(lang === 'ar' ? `🎨 Flux: اكتمل ${ok} من ${list.length}` : `Flux: ${ok} of ${list.length} done`);
+      showToast((lang === 'ar' ? `🎨 Flux: اكتمل ${ok} من ${list.length}` : `Flux: ${ok} of ${list.length} done`) + (why ? ` — ${why}` : ''));
     }
   };
 
@@ -1164,9 +1179,9 @@ export default function App() {
       const r = await fetchFluxImage((sc.cinematicPrompt || 'Cinematic documentary scene') + ', vertical composition, no text', seed);
       setSceneItems((prev) => prev.map((s, i) => (i === targetIndex ? { ...s, imageUrl: r.dataUrl, isLoading: false, isFailed: false } : s)));
       saveCachedSceneImage(sc.sceneIndex, sc.sentenceText, r.dataUrl, sc.cinematicPrompt, sc.timeRange).catch(() => {});
-    } catch {
+    } catch (e: any) {
       setSceneItems((prev) => prev.map((s, i) => (i === targetIndex ? { ...s, isLoading: false, isFailed: true } : s)));
-      showToast(lang === 'ar' ? 'تعذّر توليد Flux، جرّب بعد قليل' : 'Flux failed, try again shortly');
+      if (e?.message !== 'stopped') showToast('⚠️ Flux — ' + friendlyError(e, lang));
     } finally {
       genBusyRef.current = false;
       setFluxStatus('');
@@ -1292,6 +1307,7 @@ export default function App() {
     let gapMs = Number(info?.gapMs) || 46000;
     let lastDone = 0;
     let ok = 0;
+    let why = '';
     try {
       for (let idx = 0; idx < list.length; idx++) {
         const sc = list[idx];
@@ -1308,6 +1324,7 @@ export default function App() {
           ok++;
         } catch (e: any) {
           if (fluxStopRef.current || e?.message === 'stopped') break;
+          why = friendlyError(e, lang);
           setSceneItems((prev) => prev.map((s) => s.sceneIndex === sc.sceneIndex ? { ...s, isLoading: false, isFailed: true } : s));
         }
       }
@@ -1315,7 +1332,7 @@ export default function App() {
       setSceneItems((prev) => prev.map((s) => (s.isLoading && !s.imageUrl ? { ...s, isLoading: false, isFailed: true } : s)));
       setFluxStatus('');
       genBusyRef.current = false;
-      showToast(lang === 'ar' ? `🎬 الستوري بورد: اكتمل ${ok} من ${list.length}` : `Storyboard: ${ok} of ${list.length} done`);
+      showToast((lang === 'ar' ? `🎬 الستوري بورد: اكتمل ${ok} من ${list.length}` : `Storyboard: ${ok} of ${list.length} done`) + (why ? ` — ${why}` : ''));
     }
   };
 
@@ -1324,11 +1341,11 @@ export default function App() {
     const target = sceneItems[activeSceneIndex];
     if (!target) return;
     try {
-      const response = await fetch('/api/occasion-pick', {
+      const response = await fetchT('/api/occasion-pick', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ url: photo.full })
-      });
+      }, 60000);
       const data = await response.json().catch(() => ({}));
       if (!response.ok || !data?.dataUrl) throw new Error(data?.error || 'pick');
       setSceneItems((prev) => prev.map((s) => s.sceneIndex === target.sceneIndex ? {
@@ -1798,7 +1815,7 @@ export default function App() {
   const [hook, setHook] = useState<HookPref>(loadHook);
   // نص جديد: تصفير كل ما يخص النص القديم (الهوك يُملأ باقتباس محلي من الجديد؛ المقدمة/الختام فارغان = تلقائي؛ نص الصور يُمسح)
   useEffect(() => onTextReset((txt: string) => {
-    setHook((h: HookPref) => { const n = { ...h, title: h.on && h.mode === 'quote' ? (localQuotes(txt, 1)[0] || '') : '' }; saveHook(n); return n; });
+    setHook((h: HookPref) => { const n = { ...h, title: h.on && h.mode === 'quote' ? (localQuotes(txt, 1, 14, h.voice && h.place === 'pre')[0] || '') : '' }; saveHook(n); return n; });
     setIntro((i: IntroPref) => { const n = { ...i, title: '' }; saveIntro(n); return n; });
     setOutro((o: OutroPref) => { const n = { ...o, title: '' }; saveOutro(n); return n; });
     setSceneItems((prev: SceneItem[]) => prev.map((s: SceneItem) => (s.overlay ? { ...s, overlay: undefined } : s)));
@@ -1893,6 +1910,8 @@ export default function App() {
     if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
     toastTimerRef.current = setTimeout(() => setToastMessage(null), 5000);
   };
+  const autosaveCtxRef = useRef({ lang, showToast });
+  autosaveCtxRef.current = { lang, showToast };
 
   // =========================================================================
   // SILENT AUTO-SAVE & RESTORATION (كل 30 ثانية محلياً)
@@ -1918,6 +1937,7 @@ export default function App() {
         if (typeof saved.enableEloquenceEnhancer === 'boolean') setEnableEloquenceEnhancer(saved.enableEloquenceEnhancer);
         if (Array.isArray(saved.sceneItems) && saved.sceneItems.length > 0) {
           setSceneItems(restoreStockVideos(saved.sceneItems.map((s: any) => ({ ...s, isLoading: false }))));
+          restoreLocalVideos(saved.sceneItems, setSceneItems as any).then((n) => { if (n) showToast(lang === 'ar' ? `استُعيد ${n} فيديو من ذاكرة الجهاز` : `${n} video(s) restored from device`); }).catch(() => {});
           saved.sceneItems.forEach((sc: any) => {
             if (sc && !sc.imageUrl && sc.sentenceText) {
               getCachedSceneImage(sc.sceneIndex, sc.sentenceText).then((img) => {
@@ -2016,6 +2036,14 @@ export default function App() {
             }
           }
         });
+        if (!lsOk) {
+          if (!autosaveFailedRef.current) {
+            autosaveFailedRef.current = true;
+            setAutosaveFailed(true);
+            const ctx = autosaveCtxRef.current;
+            ctx.showToast(ctx.lang === 'ar' ? '⚠️ تعذّر الحفظ التلقائي (التخزين ممتلئ أو غير متاح). صدّر نسخة JSON الآن حتى لا يضيع عملك.' : ctx.lang === 'fr' ? '⚠️ Échec de la sauvegarde automatique (stockage plein ou indisponible). Exportez dès maintenant une copie JSON pour ne pas perdre votre travail.' : '⚠️ Auto-save failed (storage full or unavailable). Export a JSON backup now.');
+          }
+        } else if (autosaveFailedRef.current) { autosaveFailedRef.current = false; setAutosaveFailed(false); }
         if (lsOk) {
           setShowAutoSavedBadge(true);
           setTimeout(() => setShowAutoSavedBadge(false), 2000);
@@ -2095,7 +2123,7 @@ export default function App() {
       const dropped = sceneItems.slice(updated.length);
       const realDur = (voiceResult?.duration || 0) > 1 || !!voiceResult?.srtContent?.includes('-->');
       if (dropped.some((s) => s.imageUrl) && !realDur) return;
-      if (dropped.length) showToast(lang === 'ar' ? `قُصّرت المشاهد: حُذف ${dropped.length} مشهد زائد عن مدة الصوت` : `Scenes trimmed: ${dropped.length} extra scene(s) removed`);
+      if (dropped.length) showToast(lang === 'ar' ? (dropped.length === 1 ? 'قُصّرت المشاهد: حُذف مشهد واحد زائد عن مدة الصوت' : dropped.length === 2 ? 'قُصّرت المشاهد: حُذف مشهدان زائدان عن مدة الصوت' : dropped.length <= 10 ? `قُصّرت المشاهد: حُذفت ${dropped.length} مشاهد زائدة عن مدة الصوت` : `قُصّرت المشاهد: حُذف ${dropped.length} مشهداً زائداً عن مدة الصوت`) : `Scenes trimmed: ${dropped.length} extra scene(s) removed`);
 
       // Preserve existing valid images
       const preserved = updated.map(up => {
@@ -2399,8 +2427,8 @@ export default function App() {
     }
     setVoiceResult(null);
     clearAudioResult();
-    localStorage.removeItem('hfd_autosave_state');
-    showToast(t.toastCleared);
+    if (lsDrop('hfd_autosave_state')) showToast(t.toastCleared);
+    else showToast(lang === 'ar' ? '⚠️ مُسحت الشاشة لكن تعذّر حذف الحفظ التلقائي من ذاكرة الجهاز، وقد يعود المحتوى عند إعادة فتح التطبيق.' : lang === 'fr' ? '⚠️ L’écran a été effacé, mais la sauvegarde automatique n’a pas pu être supprimée de la mémoire de l’appareil ; le contenu peut réapparaître à la réouverture de l’application.' : '⚠️ Screen cleared, but the auto-save could not be deleted from device storage; content may come back when you reopen the app.');
   };
 
   // 2. Full Literal Translation Handler (ترجمة كاملة حرفية بدون أي اختصار)
@@ -2880,13 +2908,20 @@ export default function App() {
     if (!sc || sc.isLoading) return;
     if (!file.type.startsWith('video/')) { showToast(lang === 'ar' ? 'اختر ملف فيديو (MP4 أو MOV).' : 'Please choose a video file.'); return; }
     if (file.size > 150 * 1024 * 1024) { showToast(lang === 'ar' ? 'الفيديو كبير (أكثر من 150 ميغابايت).' : 'Video too large (max 150MB).'); return; }
-    const url = URL.createObjectURL(file);
+    // نسخة في الذاكرة فوراً: ملف منتقي الهاتف قد يتغير أو يُمسح بعد اختيار ملف آخر أو تغيير التطبيق
+    let blob: Blob;
+    try { blob = new Blob([await file.arrayBuffer()], { type: file.type }); }
+    catch { showToast(lang === 'ar' ? 'تعذّر قراءة الملف. اخترْه من جديد.' : 'Could not read the file. Pick it again.'); return; }
+    const url = URL.createObjectURL(blob);
     const poster = await captureVideoPoster(url);
     if (!poster) { URL.revokeObjectURL(url); showToast(lang === 'ar' ? 'تعذّر قراءة هذا الفيديو على المتصفح. جرّب MP4.' : 'Cannot read this video. Try MP4.'); return; }
+    lvState.ready = true;
+    const lk = await putLocalVideo(blob);
+    if (sc.localVideoKey) deleteLocalVideo(sc.localVideoKey).catch(() => {});
     setSceneItems((prev) => prev.map((s, k) => {
       if (k !== i) return s;
       if (s.videoUrl && s.videoUrl.startsWith('blob:')) { try { URL.revokeObjectURL(s.videoUrl); } catch {} }
-      return { ...s, imageUrl: poster, videoUrl: url, videoStart: 0, credit: undefined, stockId: undefined, genSource: 'video', isLoading: false, isFailed: false };
+      return { ...s, imageUrl: poster, videoUrl: url, videoStart: 0, credit: undefined, stockId: undefined, genSource: 'video', localVideoKey: lk || undefined, isLoading: false, isFailed: false };
     }));
     saveCachedSceneImage(sc.sceneIndex, sc.sentenceText, poster, '', sc.timeRange).catch(() => {});
     showToast(lang === 'ar' ? '🎬 أُضيف الفيديو للمشهد' : '🎬 Video added to scene');
@@ -3029,7 +3064,7 @@ export default function App() {
     const s2 = { ...newItems[idx2] };
     
     // Swap fields
-    const fields: Array<keyof typeof s1> = ['imageUrl', 'credit', 'stockId', 'cinematicPrompt', 'isFailed', 'isLoading', 'bgKind', 'bgStyle', 'bgPalette', 'isCustom', 'genSource', 'videoUrl'];
+    const fields: Array<keyof typeof s1> = ['imageUrl', 'credit', 'stockId', 'cinematicPrompt', 'isFailed', 'isLoading', 'bgKind', 'bgStyle', 'bgPalette', 'isCustom', 'genSource', 'videoUrl', 'videoStart', 'localVideoKey'];
     fields.forEach(f => {
       (newItems[idx1] as any)[f] = s2[f];
       (newItems[idx2] as any)[f] = s1[f];
@@ -3171,6 +3206,7 @@ export default function App() {
           if (typeof project.speed === 'number') setSpeed(project.speed);
           if (typeof project.enthusiasm === 'number') setEnthusiasm(project.enthusiasm);
           if (typeof project.voiceDepth === 'number') setVoiceDepth(project.voiceDepth);
+          setActiveTpl(null);
           if (project.selectedVoicePersona) setSelectedVoicePersona(project.selectedVoicePersona);
           if (project.clonedVoiceSample) setClonedVoiceSample(project.clonedVoiceSample);
           if (typeof project.bgMusicEnabled === 'boolean') setBgMusicEnabled(project.bgMusicEnabled);
@@ -3179,7 +3215,7 @@ export default function App() {
           if (typeof project.enableBassBoost === 'boolean') setEnableBassBoost(project.enableBassBoost);
           if (typeof project.enableVocalClarity === 'boolean') setEnableVocalClarity(project.enableVocalClarity);
           if (typeof project.enableEloquenceEnhancer === 'boolean') setEnableEloquenceEnhancer(project.enableEloquenceEnhancer);
-          if (Array.isArray(project.sceneItems)) setSceneItems(restoreStockVideos(project.sceneItems.map((s: any) => ({ ...s, isLoading: false }))));
+          if (Array.isArray(project.sceneItems)) { setSceneItems(restoreStockVideos(project.sceneItems.map((s: any) => ({ ...s, isLoading: false })))); restoreLocalVideos(project.sceneItems, setSceneItems as any).then((n) => { if (n) showToast(lang === 'ar' ? `استُعيد ${n} فيديو من ذاكرة الجهاز` : `${n} video(s) restored from device`); }).catch(() => {}); }
           if (project.sbDraft && Array.isArray(project.sbDraft.items) && project.sbDraft.items.length > 0) {
             try { saveSbDraft(project.sbDraft); const d = loadSbDraft(); if (d) setSbDraft(d); } catch {}
           }
@@ -3358,6 +3394,7 @@ export default function App() {
           text: first,
           dialect: selectedDialect,
           persona: selectedVoicePersona,
+          voicePref: templateVoiceFor(speed, enthusiasm, voiceDepth) ?? templateVoiceById(activeTpl),
           clonedVoice: clonedVoiceSample ? {
             id: clonedVoiceSample.id,
             name: clonedVoiceSample.name,
@@ -3437,6 +3474,7 @@ export default function App() {
           text: cleanedVoiceText,
           dialect: selectedDialect,
           persona: selectedVoicePersona,
+          voicePref: templateVoiceFor(speed, enthusiasm, voiceDepth) ?? templateVoiceById(activeTpl),
           clonedVoice: clonedVoiceSample ? {
             id: clonedVoiceSample.id,
             name: clonedVoiceSample.name,
@@ -4149,12 +4187,12 @@ export default function App() {
                     <span>{lang === 'ar' ? 'نوع القيمة التربوية للمشاهد:' : 'Educational Value Type:'}</span>
                   </label>
 
-                  <div className="relative inline-block">
+                  <div className="relative inline-block max-w-full">
                     <select
                       id="hfd-edu-value-type-dropdown"
                       value={educationValueType}
                       onChange={(e) => handleEducationValueTypeChange(e.target.value as EducationValueType)}
-                      className={`py-1.5 px-3 rounded-xl text-xs font-extrabold border transition-all cursor-pointer outline-none shadow-sm ${
+                      className={`max-w-full py-1.5 px-3 rounded-xl text-xs font-extrabold border transition-all cursor-pointer outline-none shadow-sm ${
                         isDarkMode
                           ? 'bg-slate-950 border-amber-500/60 text-amber-300 hover:border-amber-400 focus:ring-2 focus:ring-amber-500/30'
                           : 'bg-amber-50/50 border-amber-400 text-amber-950 hover:border-amber-500 focus:ring-2 focus:ring-amber-500/30'
@@ -4904,7 +4942,7 @@ export default function App() {
 
           </VPane>
           <VPane group="voice" id="p" className="space-y-3.5">
-          <VoiceQuickPresets speed={speed} enthusiasm={enthusiasm} depth={voiceDepth} setSpeed={setSpeed} setEnthusiasm={setEnthusiasm} setDepth={setVoiceDepth} inputText={inputText} ar={lang === 'ar'} isDarkMode={isDarkMode} />
+          <VoiceQuickPresets speed={speed} enthusiasm={enthusiasm} depth={voiceDepth} setSpeed={setSpeed} setEnthusiasm={setEnthusiasm} setDepth={setVoiceDepth} setPersona={setSelectedVoicePersona} onTemplate={setActiveTpl} inputText={inputText} ar={lang === 'ar'} isDarkMode={isDarkMode} />
           <div className="text-[11px] font-black opacity-80 px-0.5">{lang === 'ar' ? '🎛️ ضبط الأداء الصوتي (السرعة · الحماس · العمق)' : '🎛️ Voice Adjustment Settings'}</div>
           {/* 3 Smooth Sliders */}
           <div className={`space-y-4 p-3.5 sm:p-4 rounded-2xl border transition-colors ${
@@ -4985,12 +5023,12 @@ export default function App() {
 
             <VoiceSampleButton
               onSample={handleVoiceSample}
-              cacheKey={`${selectedVoicePersona}:${selectedDialect}:${speed}:${enthusiasm}:${voiceDepth}:${sampleFirst()}`}
+              cacheKey={`${selectedVoicePersona}:${selectedDialect}:${speed}:${enthusiasm}:${voiceDepth}:${activeTpl || ''}:${voiceEngine}:${edgePick?.target || ''}:${edgePick?.voice || ''}:${ttsServer}:${clonedVoiceSample?.id || ''}:${sampleFirst()}`}
               ar={lang === 'ar'}
               isDarkMode={isDarkMode}
             />
           </div>
-          <VoiceUndoBar speed={speed} enthusiasm={enthusiasm} depth={voiceDepth} setSpeed={setSpeed} setEnthusiasm={setEnthusiasm} setDepth={setVoiceDepth} ar={lang === 'ar'} />
+          <VoiceUndoBar speed={speed} enthusiasm={enthusiasm} depth={voiceDepth} setSpeed={setSpeed} setEnthusiasm={setEnthusiasm} setDepth={setVoiceDepth} ar={lang === 'ar'} tpl={activeTpl} setTpl={setActiveTpl} />
 
           </VPane>
           <div className="sticky bottom-1 z-20">
@@ -5276,6 +5314,7 @@ export default function App() {
           </VPane>
           <VPane group="voice" id="m" className="space-y-4">
           <TemplatesBar
+            onApply={() => setActiveTpl(null)}
             ar={lang === 'ar'}
             isDarkMode={isDarkMode}
             onToast={showToast}
@@ -5675,7 +5714,7 @@ export default function App() {
                           onPhone={(f) => handleSceneVideoFile(activeSceneIndex, f)}
                           onStock={(q) => handleMotionSingle(activeSceneIndex, q)}
                           onStart={(n) => setSceneItems((prev) => prev.map((s, k) => (k === activeSceneIndex ? { ...s, videoStart: n } : s)))}
-                          onRemove={() => setSceneItems((prev) => prev.map((s, k) => (k === activeSceneIndex ? { ...s, videoUrl: undefined, videoStart: undefined, stockId: undefined, genSource: undefined } : s)))}
+                          onRemove={() => setSceneItems((prev) => prev.map((s, k) => (k === activeSceneIndex ? { ...s, videoUrl: undefined, videoStart: undefined, stockId: undefined, genSource: undefined, localVideoKey: undefined } : s)))}
                         />
                       )}
                       {currentScene && (
@@ -6548,11 +6587,11 @@ export default function App() {
                   : 'bg-white text-slate-500 border-slate-200/90')
           }`}>
             <span className={`w-2 h-2 rounded-full shrink-0 ${
-              showAutoSavedBadge ? 'bg-emerald-500 animate-ping' : 'bg-emerald-500'
+              autosaveFailed ? 'bg-amber-500' : showAutoSavedBadge ? 'bg-emerald-500 animate-ping' : 'bg-emerald-500'
             }`} />
             <span className="text-xs">🔒☁️</span>
             <span className="tracking-tight">
-              {lang === 'ar' ? 'تم الحفظ تلقائياً في ذاكرة الجهاز' : lang === 'fr' ? 'Sauvegardé automatiquement' : 'Auto-saved locally'}
+              {autosaveFailed ? (lang === 'ar' ? '⚠️ الحفظ التلقائي متوقف: صدّر نسخة JSON' : lang === 'fr' ? '⚠️ Sauvegarde auto impossible : exportez le JSON' : '⚠️ Auto-save unavailable: export JSON') : (lang === 'ar' ? 'تم الحفظ تلقائياً في ذاكرة الجهاز' : lang === 'fr' ? 'Sauvegardé automatiquement' : 'Auto-saved locally')}
             </span>
           </div>
         </div>

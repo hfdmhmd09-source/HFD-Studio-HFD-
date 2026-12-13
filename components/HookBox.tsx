@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { onTextReset } from '../services/textReset';
+import { fetchT } from '../services/safeSignal';
 import { FieldBox } from './FieldBox';
 import { VTabBar, VPane } from './VTabs';
 import { HookPref, HOOK_SECS, HOOK_PRE, HOOK_ANIMS, HOOK_LOOKS, saveHook, localQuotes } from '../services/hook';
@@ -27,13 +28,24 @@ export const HookBox = ({ ar, isDarkMode, text, hook, onChange, sceneImgs }: Pro
     return () => { on = false; };
   }, [hook.img]);
   const clean = (text || '').replace(/\[[^\]]*\]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 2800);
-  const commit = (h: HookPref) => { onChange(h); saveHook(h); };
-  const local = useMemo(() => (hook.on && hook.mode === 'quote' ? localQuotes(clean) : []), [hook.on, hook.mode, clean]);
+  const commit = (h: HookPref) => {
+    let n = h;
+    try { // تفعيل صوت الهوك مع «الهوك أولاً» والعنوان هو الاقتباس التلقائي الأول (= أول جملة): نستبدله حتى لا يتكرر
+      const was = hook.voice && hook.place === 'pre', now = h.voice && h.place === 'pre';
+      if (now && !was && h.mode === 'quote' && h.title) {
+        const nz = (s: string) => s.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '');
+        const auto = localQuotes(clean)[0], alt = localQuotes(clean, 1, 14, true)[0];
+        if (auto && alt && nz(h.title) === nz(auto) && nz(clean).startsWith(nz(auto))) n = { ...h, title: alt };
+      }
+    } catch { /* ignore */ }
+    onChange(n); saveHook(n);
+  };
+  const local = useMemo(() => (hook.on && hook.mode === 'quote' ? localQuotes(clean, 3, 14, hook.voice && hook.place === 'pre') : []), [hook.on, hook.mode, hook.voice, hook.place, clean]);
   const suggest = async () => {
     if (busy || clean.length < 10) return;
     setBusy(true); setErr('');
     try {
-      const r = await fetch('/api/hook-suggest', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text: clean, mode: hook.mode }) });
+      const r = await fetchT('/api/hook-suggest', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text: clean, mode: hook.mode }) }, 60000);
       const ct = r.headers.get('content-type') || '';
       const d = ct.includes('json') ? await r.json().catch(() => null) : null;
       if (!d || !d.success) setErr(String(d?.error || `HTTP ${r.status}`).slice(0, 120));
@@ -89,6 +101,7 @@ export const HookBox = ({ ar, isDarkMode, text, hook, onChange, sceneImgs }: Pro
             <FieldBox inline value={hook.title} ar={ar} isDarkMode={isDarkMode} onClear={() => commit({ ...hook, title: '' })}>
               <input type="text" dir="auto" value={hook.title} maxLength={120}
                 placeholder={ar ? 'اقتباس من النص أو اكتب هوكك' : 'Quote from the text or type your hook'}
+                onPaste={(e: React.ClipboardEvent<HTMLInputElement>) => { const t = e.clipboardData.getData('text').replace(/\s+/g, ' ').trim(); if (t) { e.preventDefault(); commit({ ...hook, title: t.slice(0, 120) }); } }}
                 onChange={(e: React.ChangeEvent<HTMLInputElement>) => commit({ ...hook, title: e.target.value })}
                 className={inp} />
             </FieldBox>

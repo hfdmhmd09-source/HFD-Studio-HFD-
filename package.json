@@ -19,7 +19,7 @@
     "jszip": "^3.10.2",
     "@breezystack/lamejs": "^1.2.7",
     "lucide-react": "^1.32.0",
-    "msedge-tts": "latest",
+    "msedge-tts": "2.1.1",
     "react": "^19.2.3",
     "react-dom": "^19.2.3",
     "tesseract.js": "^7.0.0",

@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from 'react';
+import { fetchT } from '../services/safeSignal';
 
 const KEY = 'hfd_tts_server';
 const KNOWN = ['auto', 'google', 'edge', 'cloudflare', 'azure'];
@@ -15,7 +16,7 @@ export const TtsServerSheet = ({ open, onClose, server, setServer, ar, isDarkMod
   const [err, setErr] = useState(false);
   const load = () => {
     setErr(false);
-    fetch('/api/tts-servers').then((r) => r.json()).then((j) => { if (Array.isArray(j)) setList(j); else setErr(true); }).catch(() => setErr(true));
+    fetchT('/api/tts-servers', {}, 20000).then((r) => r.json()).then((j) => { if (Array.isArray(j)) setList(j); else setErr(true); }).catch(() => setErr(true));
   };
   useEffect(() => { if (open) load(); }, [open]);
   if (!open) return null;

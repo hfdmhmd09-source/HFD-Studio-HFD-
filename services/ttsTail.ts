@@ -1,7 +1,16 @@
 // HFD Studio - كشف فرقعة/ضوضاء نهاية مقطع TTS (يظهر في Gemini): مقطع أخير قصير عالٍ شبيه بالضوضاء ومعزول بوقفة عن الكلام.
 // العتبات نسبية من مستوى الصوت نفسه؛ وتمييز الضوضاء عن الكلام بمعدل عبور الصفر (الكلام المصوَّت منخفض، الضوضاء مرتفع).
 // يُرجع موضع القص (رقم العينة) أو null إن لم يوجد شيء؛ لا يقصّ مقطعاً هو الوحيد ولا مقطعاً متصلاً بالكلام.
+import { findBurstCut } from './ttsBurst';
+
+/** أصغر موضع قصّ بين الكاشفين: (1) نبضة عالية بعد وقفة، (2) ضجة بصمتها (إزاحة صفرية + طاقة) حتى لو التصقت بالكلام */
 export function findTailGlitchCut(data: ArrayLike<number>, sr: number): number | null {
+  const a = findGapGlitchCut(data, sr);
+  const b = findBurstCut(data, sr);
+  return a === null ? b : b === null ? a : Math.min(a, b);
+}
+
+function findGapGlitchCut(data: ArrayLike<number>, sr: number): number | null {
   const ws = Math.max(1, Math.floor(sr * 0.01)); // نافذة 10ms
   const n = Math.floor(data.length / ws);
   if (n < 40) return null;

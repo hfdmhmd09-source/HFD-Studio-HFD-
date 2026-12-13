@@ -5,6 +5,7 @@ import { cleanTextPure } from '../services/textCleanService';
 import { summarizeText, SummarizeLevel } from '../services/textSummarizeService';
 import { saveText, listTexts, deleteText, stamp, isDestructiveChange, SavedText } from '../services/textBackupStore';
 import { saveFile } from '../services/fileSaveService';
+import { friendlyError } from '../services/friendlyError';
 
 type Props = {
   value: string;
@@ -17,9 +18,9 @@ type Props = {
 };
 
 const L: Record<string, Record<string, string>> = {
-  ar: { undo: 'تراجع', redo: 'إعادة', clean: 'تنقية', expand: 'تكبير', close: 'إغلاق', tashkeel: 'حذف التشكيل', emoji: 'حذف الإيموجي', inline: 'حذف التوقيتات داخل النص (مثل 00:04)', done: 'تمت التنقية ✓', same: 'النص نظيف أصلاً', words: 'كلمة', read: 'قراءة', stop: 'إيقاف', noTts: 'القراءة الصوتية غير متاحة في هذا المتصفح', proof: 'تدقيق', proofTitle: 'التدقيق النحوي والإملائي', proofBusy: 'جارٍ التدقيق', cancel: 'إلغاء', accept: 'قبول', reject: 'رفض', changedOf: 'جزء تم تعديله من', skippedN: 'جزء تُرك كما هو للأمان', proofErr: 'تعذّر التدقيق الآن (الحصة أو الاتصال)، حاول لاحقاً', proofNone: 'لا توجد أخطاء تحتاج تصحيحاً ✓', save: 'حفظ', saved: 'تم حفظ الملف ✓', smartRead: 'قراءة ذكية', readSelected: 'قراءة المحدد', diacritizing: 'جارٍ التشكيل والقراءة...' },
-  fr: { undo: 'Annuler', redo: 'Rétablir', clean: 'Nettoyer', expand: 'Agrandir', close: 'Fermer', tashkeel: 'Retirer les voyelles (tashkeel)', emoji: 'Retirer les emojis', inline: 'Retirer les minutages dans le texte (ex. 00:04)', done: 'Texte nettoyé ✓', same: 'Le texte est déjà propre', words: 'mots', read: 'Lire', stop: 'Arrêter', noTts: 'Lecture vocale indisponible sur ce navigateur', proof: 'Corriger', proofTitle: 'Correction grammaticale et orthographique', proofBusy: 'Correction en cours', cancel: 'Annuler', accept: 'Accepter', reject: 'Refuser', changedOf: 'partie(s) modifiée(s) sur', skippedN: 'partie(s) laissée(s) telles quelles par sécurité', proofErr: 'Correction impossible pour le moment (quota ou connexion)', proofNone: 'Aucune faute à corriger ✓', save: 'Enregistrer', saved: 'Fichier enregistré ✓', smartRead: 'Lecture intelligente', readSelected: 'Lire la sélection', diacritizing: 'Préparation vocale...' },
-  en: { undo: 'Undo', redo: 'Redo', clean: 'Clean', expand: 'Expand', close: 'Close', tashkeel: 'Remove diacritics', emoji: 'Remove emojis', inline: 'Remove timestamps inside text (e.g. 00:04)', done: 'Text cleaned ✓', same: 'Text is already clean', words: 'words', read: 'Read', stop: 'Stop', noTts: 'Speech is not available in this browser', proof: 'Proofread', proofTitle: 'Grammar and spelling check', proofBusy: 'Proofreading', cancel: 'Cancel', accept: 'Accept', reject: 'Reject', changedOf: 'part(s) changed out of', skippedN: 'part(s) kept as-is for safety', proofErr: 'Proofreading failed (quota or connection), try later', proofNone: 'No errors to fix ✓', save: 'Save', saved: 'File saved ✓', smartRead: 'Smart Read', readSelected: 'Read Selected', diacritizing: 'Diacritizing & reading...' },
+  ar: { undo: 'تراجع', redo: 'إعادة', clean: 'تنقية', expand: 'تكبير', close: 'إغلاق', tashkeel: 'حذف التشكيل', emoji: 'حذف الإيموجي', inline: 'حذف التوقيتات داخل النص (مثل 00:04)', done: 'تمت التنقية ✓', same: 'النص نظيف أصلاً', words: 'كلمة', read: 'قراءة', stop: 'إيقاف', noTts: 'القراءة الصوتية غير متاحة في هذا المتصفح', proof: 'تدقيق', proofTitle: 'التدقيق النحوي والإملائي', proofBusy: 'جارٍ التدقيق', cancel: 'إلغاء', accept: 'قبول', reject: 'رفض', changedOf: 'جزء تم تعديله من', skippedN: 'جزء تُرك كما هو للأمان', proofErr: 'تعذّر التدقيق', proofNone: 'لا توجد أخطاء تحتاج تصحيحاً ✓', save: 'حفظ', saved: 'تم حفظ الملف ✓', smartRead: 'قراءة ذكية', readSelected: 'قراءة المحدد', diacritizing: 'جارٍ التشكيل والقراءة...' },
+  fr: { undo: 'Annuler', redo: 'Rétablir', clean: 'Nettoyer', expand: 'Agrandir', close: 'Fermer', tashkeel: 'Retirer les voyelles (tashkeel)', emoji: 'Retirer les emojis', inline: 'Retirer les minutages dans le texte (ex. 00:04)', done: 'Texte nettoyé ✓', same: 'Le texte est déjà propre', words: 'mots', read: 'Lire', stop: 'Arrêter', noTts: 'Lecture vocale indisponible sur ce navigateur', proof: 'Corriger', proofTitle: 'Correction grammaticale et orthographique', proofBusy: 'Correction en cours', cancel: 'Annuler', accept: 'Accepter', reject: 'Refuser', changedOf: 'partie(s) modifiée(s) sur', skippedN: 'partie(s) laissée(s) telles quelles par sécurité', proofErr: 'Correction impossible', proofNone: 'Aucune faute à corriger ✓', save: 'Enregistrer', saved: 'Fichier enregistré ✓', smartRead: 'Lecture intelligente', readSelected: 'Lire la sélection', diacritizing: 'Préparation vocale...' },
+  en: { undo: 'Undo', redo: 'Redo', clean: 'Clean', expand: 'Expand', close: 'Close', tashkeel: 'Remove diacritics', emoji: 'Remove emojis', inline: 'Remove timestamps inside text (e.g. 00:04)', done: 'Text cleaned ✓', same: 'Text is already clean', words: 'words', read: 'Read', stop: 'Stop', noTts: 'Speech is not available in this browser', proof: 'Proofread', proofTitle: 'Grammar and spelling check', proofBusy: 'Proofreading', cancel: 'Cancel', accept: 'Accept', reject: 'Reject', changedOf: 'part(s) changed out of', skippedN: 'part(s) kept as-is for safety', proofErr: 'Proofreading failed', proofNone: 'No errors to fix ✓', save: 'Save', saved: 'File saved ✓', smartRead: 'Smart Read', readSelected: 'Read Selected', diacritizing: 'Diacritizing & reading...' },
 };
 
 const L2: Record<string, Record<string, string>> = {
@@ -245,7 +246,8 @@ const TextEditToolbar: React.FC<Props> = ({ value, onChange, isDarkMode, lang, i
       flash(t.emptyText);
       return;
     }
-    await saveText(valueRef.current, 'manual', libTitle);
+    const saved = await saveText(valueRef.current, 'manual', libTitle);
+    if (!saved) { flash(lang === 'ar' ? '⚠️ تعذّر الحفظ في المكتبة' : lang === 'fr' ? '⚠️ Échec de l’enregistrement' : '⚠️ Could not save to library'); return; }
     setLibTitle('');
     await refreshLib();
     flash(t.savedLib);
@@ -400,13 +402,13 @@ const TextEditToolbar: React.FC<Props> = ({ value, onChange, isDarkMode, lang, i
       }
       if (r.changed === 0) {
         setProof(null);
-        flash(t.proofNone);
+        flash(r.skipped ? t.proofErr : t.proofNone);
         return;
       }
       setProof({ busy: false, progress: '', fixed: r.text, changed: r.changed, total: r.total, skipped: r.skipped });
     } catch (e) {
       setProof(null);
-      flash(t.proofErr);
+      flash(`${t.proofErr} — ${friendlyError(e, lang)}`);
     }
   };
 
